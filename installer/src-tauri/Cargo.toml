@@ -1,0 +1,31 @@
+[package]
+name = "peekaboo-setup"
+version = "1.0.0"
+description = "Peekaboo Windows Installer"
+authors = ["Peekaboo Contributors"]
+edition = "2021"
+
+[lib]
+name = "peekaboo_setup_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+winreg = "0.55"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+debug = false
+strip = true
+lto = true
+opt-level = "s"
+codegen-units = 1
