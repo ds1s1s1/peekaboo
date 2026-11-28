@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+installer/node_modules/
+installer/dist/
+installer/src-tauri/target/
+release/
+*.pdb
+*.log
+.DS_Store
