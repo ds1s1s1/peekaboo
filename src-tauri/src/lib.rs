@@ -2,17 +2,21 @@ pub mod brightness;
 pub mod dimmer;
 pub mod monitors;
 pub mod state;
+pub mod taskbar_widget;
 pub mod window_fx;
 
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -29,18 +33,16 @@ use crate::state::{
     load_settings_from, reconcile_target_monitors, save_settings_to, set_launch_on_startup,
     settings_file_path, AppSettings, Language, MonitorBounds, MonitorInfo, UiSnapshot,
 };
+use crate::taskbar_widget::{TaskbarWidget, WidgetEvent, WidgetViewState};
 use crate::window_fx::{
-    apply_clear_glass, apply_flyout_styles, apply_inline_taskbar_styles, bar_x_to_offset,
-    compute_flyout_position, compute_taskbar_bar_position, probe_taskbar_geometry,
-    reassert_inline_topmost,
+    apply_clear_glass, apply_flyout_styles, compute_flyout_position, probe_taskbar_geometry,
 };
 
-const BAR_WIDTH_LOGICAL: f64 = 168.0;
-const BAR_HEIGHT_LOGICAL: f64 = 32.0;
 const FLYOUT_WIDTH_LOGICAL: f64 = 356.0;
 const FLYOUT_HEIGHT_LOGICAL: f64 = 544.0;
+const FLYOUT_IDLE_DESTROY_SECS: u64 = 15;
 
-// 0xAABBGGRR tint for Flyout Windows Acrylic glass (bar stays 100% frameless transparent)
+// 0xAABBGGRR tint for Flyout Windows Acrylic glass
 const FLYOUT_GLASS_TINT: u32 = 0xD815110D;
 
 static GLOBAL_SNAPSHOT_STORE: OnceLock<Arc<Mutex<BrightnessSnapshotStore>>> = OnceLock::new();
@@ -60,9 +62,11 @@ pub struct AppController {
     snapshot_store: Arc<Mutex<BrightnessSnapshotStore>>,
     hotkey_error: Mutex<Option<String>>,
     watcher: Mutex<Option<DisplayWatcher>>,
+    bar_widget: Mutex<Option<TaskbarWidget>>,
     last_persist: Mutex<Option<Instant>>,
     last_flyout_blur: Mutex<Option<Instant>>,
-    keep_topmost_running: Arc<AtomicBool>,
+    flyout_hide_gen: Arc<AtomicU64>,
+    quitting: Arc<AtomicBool>,
 }
 
 impl AppController {
@@ -70,7 +74,6 @@ impl AppController {
         let store = Arc::new(Mutex::new(BrightnessSnapshotStore::new()));
         let _ = GLOBAL_SNAPSHOT_STORE.set(Arc::clone(&store));
 
-        // Panic hook guarantees original monitor brightness is restored even on crash
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Some(s) = GLOBAL_SNAPSHOT_STORE.get() {
@@ -105,13 +108,43 @@ impl AppController {
             snapshot_store: store,
             hotkey_error: Mutex::new(None),
             watcher: Mutex::new(None),
+            bar_widget: Mutex::new(None),
             last_persist: Mutex::new(None),
             last_flyout_blur: Mutex::new(None),
-            keep_topmost_running: Arc::new(AtomicBool::new(true)),
+            flyout_hide_gen: Arc::new(AtomicU64::new(0)),
+            quitting: Arc::new(AtomicBool::new(false)),
         };
 
         controller.apply_outputs(None);
         controller
+    }
+
+    fn widget_view(&self) -> WidgetViewState {
+        self.settings
+            .lock()
+            .map(|s| WidgetViewState {
+                visible: s.show_taskbar_bar,
+                enabled: s.enabled,
+                blackout_pct: s.blackout_pct,
+                linked: s.linked,
+                bar_offset_x: s.bar_offset_x,
+            })
+            .unwrap_or(WidgetViewState {
+                visible: true,
+                enabled: false,
+                blackout_pct: 75,
+                linked: true,
+                bar_offset_x: None,
+            })
+    }
+
+    fn sync_bar_widget(&self) {
+        let view = self.widget_view();
+        if let Ok(guard) = self.bar_widget.lock() {
+            if let Some(widget) = guard.as_ref() {
+                widget.sync(view);
+            }
+        }
     }
 
     fn snapshot(&self) -> UiSnapshot {
@@ -187,9 +220,6 @@ impl AppController {
             return;
         }
 
-        // Compute per-monitor hardware brightness:
-        // In linked mode, each monitor scales proportionally from its own baseline.
-        // In independent mode, every DDC-capable target receives `hardware_brightness_pct`.
         let ddc_targets: Vec<(String, u8)> = monitors
             .iter()
             .filter(|m| m.supports_ddc && target_set.contains(m.id.as_str()))
@@ -215,8 +245,11 @@ impl AppController {
     }
 
     fn emit_snapshot(&self, app: &AppHandle) -> UiSnapshot {
+        self.sync_bar_widget();
         let snap = self.snapshot();
-        let _ = app.emit("peekaboo://state", &snap);
+        if app.get_webview_window("flyout").is_some() {
+            let _ = app.emit("peekaboo://state", &snap);
+        }
         snap
     }
 
@@ -248,13 +281,21 @@ impl AppController {
         let removed: Vec<String> = prev_targets.difference(&new_targets).cloned().collect();
         self.apply_outputs(Some(removed));
         self.persist_settings();
-        reposition_taskbar_bar(app, self);
+        if let Ok(guard) = self.bar_widget.lock() {
+            if let Some(widget) = guard.as_ref() {
+                widget.reposition();
+            }
+        }
         self.emit_snapshot(app)
     }
 
     fn cleanup_and_restore(&self) {
-        self.keep_topmost_running.store(false, Ordering::Relaxed);
         self.persist_settings();
+        if let Ok(mut b) = self.bar_widget.lock() {
+            if let Some(widget) = b.take() {
+                widget.shutdown();
+            }
+        }
         if let Ok(mut w) = self.watcher.lock() {
             if let Some(mut watcher) = w.take() {
                 watcher.shutdown();
@@ -280,8 +321,7 @@ pub fn parse_hotkey_shortcut(combo: &str) -> Result<Shortcut, String> {
         .collect::<Vec<_>>()
         .join("+");
 
-    Shortcut::from_str(&normalized)
-        .map_err(|e| format!("Invalid shortcut '{combo}': {e}"))
+    Shortcut::from_str(&normalized).map_err(|e| format!("Invalid shortcut '{combo}': {e}"))
 }
 
 fn register_global_hotkey(app: &AppHandle, combo: &str) -> Result<(), String> {
@@ -302,7 +342,12 @@ fn register_global_hotkey(app: &AppHandle, combo: &str) -> Result<(), String> {
     .map_err(|e| format!("Could not register '{combo}': {e}"))
 }
 
-fn physical_window_size(win: &WebviewWindow, logical_w: f64, logical_h: f64, scale: f64) -> (i32, i32) {
+fn physical_window_size(
+    win: &WebviewWindow,
+    logical_w: f64,
+    logical_h: f64,
+    scale: f64,
+) -> (i32, i32) {
     if let Ok(sz) = win.outer_size() {
         if sz.width > 0 && sz.height > 0 {
             return (sz.width as i32, sz.height as i32);
@@ -312,47 +357,6 @@ fn physical_window_size(win: &WebviewWindow, logical_w: f64, logical_h: f64, sca
         (logical_w * scale).round() as i32,
         (logical_h * scale).round() as i32,
     )
-}
-
-fn apply_native_window_fx(app: &AppHandle) {
-    if let Some(bar) = app.get_webview_window("bar") {
-        if let Ok(raw) = bar.hwnd() {
-            apply_inline_taskbar_styles(raw.0 as HWND);
-        }
-    }
-    if let Some(flyout) = app.get_webview_window("flyout") {
-        if let Ok(raw) = flyout.hwnd() {
-            let hwnd = raw.0 as HWND;
-            apply_flyout_styles(hwnd);
-            apply_clear_glass(hwnd, FLYOUT_GLASS_TINT);
-        }
-    }
-}
-
-fn reposition_taskbar_bar(app: &AppHandle, ctrl: &AppController) {
-    let Some(bar) = app.get_webview_window("bar") else {
-        return;
-    };
-    let (show, saved_offset_x) = ctrl
-        .settings
-        .lock()
-        .map(|s| (s.show_taskbar_bar, s.bar_offset_x))
-        .unwrap_or((true, None));
-
-    let geom = probe_taskbar_geometry();
-    let (phys_w, phys_h) =
-        physical_window_size(&bar, BAR_WIDTH_LOGICAL, BAR_HEIGHT_LOGICAL, geom.dpi_scale);
-    let (x, y) = compute_taskbar_bar_position(&geom, phys_w, phys_h, saved_offset_x);
-
-    let _ = bar.set_position(PhysicalPosition::new(x, y));
-    if show {
-        let _ = bar.show();
-        if let Ok(raw) = bar.hwnd() {
-            apply_inline_taskbar_styles(raw.0 as HWND);
-        }
-    } else {
-        let _ = bar.hide();
-    }
 }
 
 fn position_flyout_window(flyout: &WebviewWindow) {
@@ -367,18 +371,110 @@ fn position_flyout_window(flyout: &WebviewWindow) {
     let _ = flyout.set_position(PhysicalPosition::new(x, y));
 }
 
-fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
-    let Some(flyout) = app.get_webview_window("flyout") else {
-        return;
-    };
+fn schedule_flyout_idle_destroy(app: &AppHandle) {
     let ctrl = app.state::<AppController>();
-    let is_visible = flyout.is_visible().unwrap_or(false);
-    if is_visible && !force_open {
-        let _ = flyout.hide();
+    let gen = ctrl.flyout_hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen_ref = Arc::clone(&ctrl.flyout_hide_gen);
+    let quitting = Arc::clone(&ctrl.quitting);
+    let handle = app.clone();
+
+    let _ = std::thread::Builder::new()
+        .name("peekaboo-flyout-reaper".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(FLYOUT_IDLE_DESTROY_SECS));
+            if quitting.load(Ordering::Relaxed) {
+                return;
+            }
+            if gen_ref.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if let Some(flyout) = handle.get_webview_window("flyout") {
+                if !flyout.is_visible().unwrap_or(false) {
+                    let _ = flyout.destroy();
+                }
+            }
+        });
+}
+
+fn hide_and_schedule_flyout(app: &AppHandle, flyout: &WebviewWindow) {
+    let _ = flyout.hide();
+    schedule_flyout_idle_destroy(app);
+}
+
+fn ensure_and_show_flyout(app: &AppHandle) {
+    let ctrl = app.state::<AppController>();
+    // Cancel any pending idle WebView2 destruction
+    ctrl.flyout_hide_gen.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(flyout) = app.get_webview_window("flyout") {
+        position_flyout_window(&flyout);
+        let _ = flyout.show();
+        position_flyout_window(&flyout);
+        let _ = flyout.set_focus();
         return;
     }
 
-    // Prevent immediate reopen when user clicked tray/widget to dismiss an already-open flyout
+    let handle_for_load = app.clone();
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "flyout",
+        WebviewUrl::App("index.html?view=flyout".into()),
+    )
+    .title("Peekaboo")
+    .inner_size(FLYOUT_WIDTH_LOGICAL, FLYOUT_HEIGHT_LOGICAL)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .visible(false)
+    .on_page_load(move |win, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            position_flyout_window(&win);
+            let _ = win.show();
+            position_flyout_window(&win);
+            let _ = win.set_focus();
+            let c = handle_for_load.state::<AppController>();
+            let _ = c.emit_snapshot(&handle_for_load);
+        }
+    });
+
+    if let Ok(flyout) = builder.build() {
+        if let Ok(raw) = flyout.hwnd() {
+            let hwnd = raw.0 as HWND;
+            apply_flyout_styles(hwnd);
+            apply_clear_glass(hwnd, FLYOUT_GLASS_TINT);
+        }
+        position_flyout_window(&flyout);
+
+        let flyout_clone = flyout.clone();
+        let app_for_blur = app.clone();
+        flyout.on_window_event(move |event| {
+            if let WindowEvent::Focused(false) = event {
+                if let Ok(mut guard) = app_for_blur
+                    .state::<AppController>()
+                    .last_flyout_blur
+                    .lock()
+                {
+                    *guard = Some(Instant::now());
+                }
+                hide_and_schedule_flyout(&app_for_blur, &flyout_clone);
+            }
+        });
+    }
+}
+
+fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
+    let ctrl = app.state::<AppController>();
+    if let Some(flyout) = app.get_webview_window("flyout") {
+        let is_visible = flyout.is_visible().unwrap_or(false);
+        if is_visible && !force_open {
+            hide_and_schedule_flyout(app, &flyout);
+            return;
+        }
+    }
+
     if !force_open {
         let recently_blurred = ctrl
             .last_flyout_blur
@@ -392,11 +488,65 @@ fn toggle_flyout_window(app: &AppHandle, force_open: bool) {
         }
     }
 
-    position_flyout_window(&flyout);
-    let _ = flyout.show();
-    // Re-clamp after show in case WebView2/DPI updated outer_size on first reveal
-    position_flyout_window(&flyout);
-    let _ = flyout.set_focus();
+    ensure_and_show_flyout(app);
+}
+
+fn request_clean_exit(app: &AppHandle) {
+    let ctrl = app.state::<AppController>();
+    if ctrl.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = app.remove_tray_by_id("peekaboo-tray");
+    if let Some(flyout) = app.get_webview_window("flyout") {
+        let _ = flyout.destroy();
+    }
+    ctrl.cleanup_and_restore();
+    app.exit(0);
+}
+
+fn apply_blackout_pct(app: &AppHandle, pct: u8) -> UiSnapshot {
+    let ctrl = app.state::<AppController>();
+    let baseline = {
+        let monitors = ctrl.monitors.lock().map(|g| g.clone()).unwrap_or_default();
+        let targets = ctrl
+            .settings
+            .lock()
+            .map(|s| s.target_monitors.clone())
+            .unwrap_or_default();
+        effective_baseline_pct(&monitors, &targets)
+    };
+    if let Ok(mut s) = ctrl.settings.lock() {
+        apply_blackout_change(&mut s, pct, baseline);
+        if pct > 0 && !s.enabled {
+            s.enabled = true;
+        }
+    }
+    ctrl.apply_outputs(None);
+    ctrl.persist_settings_throttled();
+    ctrl.emit_snapshot(app)
+}
+
+fn apply_quick_delta_internal(app: &AppHandle, delta: i16) -> UiSnapshot {
+    let ctrl = app.state::<AppController>();
+    let baseline = {
+        let monitors = ctrl.monitors.lock().map(|g| g.clone()).unwrap_or_default();
+        let targets = ctrl
+            .settings
+            .lock()
+            .map(|s| s.target_monitors.clone())
+            .unwrap_or_default();
+        effective_baseline_pct(&monitors, &targets)
+    };
+    if let Ok(mut s) = ctrl.settings.lock() {
+        let next = (s.blackout_pct as i16 + delta).clamp(0, 100) as u8;
+        apply_blackout_change(&mut s, next, baseline);
+        if next > 0 && !s.enabled {
+            s.enabled = true;
+        }
+    }
+    ctrl.apply_outputs(None);
+    ctrl.persist_settings_throttled();
+    ctrl.emit_snapshot(app)
 }
 
 #[tauri::command]
@@ -405,10 +555,7 @@ fn get_state(ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
 }
 
 #[tauri::command]
-fn refresh_monitors_cmd(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-) -> UiSnapshot {
+fn refresh_monitors_cmd(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
     ctrl.refresh_monitors(&app)
 }
 
@@ -427,29 +574,8 @@ fn set_enabled(
 }
 
 #[tauri::command]
-fn set_blackout(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-    pct: u8,
-) -> UiSnapshot {
-    let baseline = {
-        let monitors = ctrl.monitors.lock().map(|g| g.clone()).unwrap_or_default();
-        let targets = ctrl
-            .settings
-            .lock()
-            .map(|s| s.target_monitors.clone())
-            .unwrap_or_default();
-        effective_baseline_pct(&monitors, &targets)
-    };
-    if let Ok(mut s) = ctrl.settings.lock() {
-        apply_blackout_change(&mut s, pct, baseline);
-        if pct > 0 && !s.enabled {
-            s.enabled = true;
-        }
-    }
-    ctrl.apply_outputs(None);
-    ctrl.persist_settings_throttled();
-    ctrl.emit_snapshot(&app)
+fn set_blackout(app: AppHandle, pct: u8) -> UiSnapshot {
+    apply_blackout_pct(&app, pct)
 }
 
 #[tauri::command]
@@ -479,30 +605,8 @@ fn set_hardware_brightness(
 }
 
 #[tauri::command]
-fn adjust_quick_delta(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-    delta: i16,
-) -> UiSnapshot {
-    let baseline = {
-        let monitors = ctrl.monitors.lock().map(|g| g.clone()).unwrap_or_default();
-        let targets = ctrl
-            .settings
-            .lock()
-            .map(|s| s.target_monitors.clone())
-            .unwrap_or_default();
-        effective_baseline_pct(&monitors, &targets)
-    };
-    if let Ok(mut s) = ctrl.settings.lock() {
-        let next = (s.blackout_pct as i16 + delta).clamp(0, 100) as u8;
-        apply_blackout_change(&mut s, next, baseline);
-        if next > 0 && !s.enabled {
-            s.enabled = true;
-        }
-    }
-    ctrl.apply_outputs(None);
-    ctrl.persist_settings();
-    ctrl.emit_snapshot(&app)
+fn adjust_quick_delta(app: AppHandle, delta: i16) -> UiSnapshot {
+    apply_quick_delta_internal(&app, delta)
 }
 
 #[tauri::command]
@@ -595,42 +699,6 @@ fn set_show_taskbar_bar(
     if let Ok(mut s) = ctrl.settings.lock() {
         s.show_taskbar_bar = show;
     }
-    reposition_taskbar_bar(&app, &ctrl);
-    ctrl.persist_settings();
-    ctrl.emit_snapshot(&app)
-}
-
-#[tauri::command]
-fn save_bar_position(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-    x: i32,
-) -> UiSnapshot {
-    let geom = probe_taskbar_geometry();
-    let phys_w = app
-        .get_webview_window("bar")
-        .map(|b| physical_window_size(&b, BAR_WIDTH_LOGICAL, BAR_HEIGHT_LOGICAL, geom.dpi_scale).0)
-        .unwrap_or_else(|| (BAR_WIDTH_LOGICAL * geom.dpi_scale).round() as i32);
-
-    let offset = bar_x_to_offset(&geom, x, phys_w);
-    if let Ok(mut s) = ctrl.settings.lock() {
-        s.bar_offset_x = Some(offset);
-    }
-    // Snap Y cleanly back to vertically centered inside the taskbar strip
-    reposition_taskbar_bar(&app, &ctrl);
-    ctrl.persist_settings();
-    ctrl.emit_snapshot(&app)
-}
-
-#[tauri::command]
-fn reset_bar_position(
-    app: AppHandle,
-    ctrl: tauri::State<'_, AppController>,
-) -> UiSnapshot {
-    if let Ok(mut s) = ctrl.settings.lock() {
-        s.bar_offset_x = None;
-    }
-    reposition_taskbar_bar(&app, &ctrl);
     ctrl.persist_settings();
     ctrl.emit_snapshot(&app)
 }
@@ -674,14 +742,13 @@ fn toggle_flyout(app: AppHandle) {
 #[tauri::command]
 fn hide_flyout(app: AppHandle) {
     if let Some(flyout) = app.get_webview_window("flyout") {
-        let _ = flyout.hide();
+        hide_and_schedule_flyout(&app, &flyout);
     }
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle, ctrl: tauri::State<'_, AppController>) {
-    ctrl.cleanup_and_restore();
-    app.exit(0);
+fn quit_app(app: AppHandle) {
+    request_clean_exit(&app);
 }
 
 fn acquire_single_instance_mutex() -> bool {
@@ -702,7 +769,7 @@ fn acquire_single_instance_mutex() -> bool {
 }
 
 pub fn run() {
-    // Critical: enable Per-Monitor V2 DPI awareness BEFORE initial monitor enumeration
+    // Enable Per-Monitor V2 DPI awareness BEFORE initial monitor enumeration
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -728,8 +795,6 @@ pub fn run() {
             toggle_target_monitor,
             set_language,
             set_show_taskbar_bar,
-            save_bar_position,
-            reset_bar_position,
             set_hotkey,
             set_startup_enabled,
             toggle_flyout,
@@ -740,55 +805,53 @@ pub fn run() {
             let handle = app.handle().clone();
             let ctrl = app.state::<AppController>();
 
-            // Configure native inline taskbar widget + Flyout styles & initial positions
-            apply_native_window_fx(&handle);
-            reposition_taskbar_bar(&handle, &ctrl);
-            if let Some(flyout) = app.get_webview_window("flyout") {
-                position_flyout_window(&flyout);
-            }
-
-            // Lightweight z-order keeper so the inline widget stays visible above Shell_TrayWnd
-            if let Some(bar) = app.get_webview_window("bar") {
-                if let Ok(raw) = bar.hwnd() {
-                    let bar_hwnd_raw = raw.0 as isize;
-                    let running = Arc::clone(&ctrl.keep_topmost_running);
-                    let app_z = handle.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("peekaboo-bar-zorder".into())
-                        .spawn(move || {
-                            while running.load(Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_millis(1200));
-                                if !running.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let show = app_z
-                                    .state::<AppController>()
-                                    .settings
-                                    .lock()
-                                    .map(|s| s.show_taskbar_bar)
-                                    .unwrap_or(false);
-                                if show {
-                                    reassert_inline_topmost(bar_hwnd_raw as HWND);
-                                }
-                            }
-                        });
-                }
-            }
-
-            // Auto-hide flyout on focus loss and record timestamp to prevent click-reopen race
-            if let Some(flyout) = app.get_webview_window("flyout") {
-                let flyout_clone = flyout.clone();
-                let app_for_blur = handle.clone();
-                flyout.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
-                        if let Ok(mut guard) =
-                            app_for_blur.state::<AppController>().last_flyout_blur.lock()
-                        {
-                            *guard = Some(Instant::now());
-                        }
-                        let _ = flyout_clone.hide();
+            // Start zero-WebView2 native Rust layered Win32 inline taskbar widget
+            let widget_handle = handle.clone();
+            let widget = TaskbarWidget::start(ctrl.widget_view(), move |event| match event {
+                WidgetEvent::ToggleEnabled => {
+                    let c = widget_handle.state::<AppController>();
+                    if let Ok(mut s) = c.settings.lock() {
+                        s.enabled = !s.enabled;
                     }
-                });
+                    c.apply_outputs(None);
+                    c.persist_settings();
+                    c.emit_snapshot(&widget_handle);
+                }
+                WidgetEvent::SetBlackout(pct) => {
+                    let _ = apply_blackout_pct(&widget_handle, pct);
+                }
+                WidgetEvent::AdjustDelta(delta) => {
+                    let _ = apply_quick_delta_internal(&widget_handle, delta);
+                }
+                WidgetEvent::ToggleFlyout => {
+                    let h = widget_handle.clone();
+                    let _ = widget_handle.run_on_main_thread(move || {
+                        toggle_flyout_window(&h, false);
+                    });
+                }
+                WidgetEvent::SaveOffsetX(offset) => {
+                    let c = widget_handle.state::<AppController>();
+                    if let Ok(mut s) = c.settings.lock() {
+                        s.bar_offset_x = Some(offset);
+                    }
+                    c.persist_settings();
+                }
+                WidgetEvent::ResetOffsetX => {
+                    let c = widget_handle.state::<AppController>();
+                    if let Ok(mut s) = c.settings.lock() {
+                        s.bar_offset_x = None;
+                    }
+                    c.persist_settings();
+                }
+                WidgetEvent::RequestQuit => {
+                    let h = widget_handle.clone();
+                    let _ = widget_handle.run_on_main_thread(move || {
+                        request_clean_exit(&h);
+                    });
+                }
+            });
+            if let Ok(mut guard) = ctrl.bar_widget.lock() {
+                *guard = Some(widget);
             }
 
             // Register global hotkey
@@ -814,12 +877,27 @@ pub fn run() {
             }
 
             // Build System Tray icon & menu
-            let toggle_item = MenuItem::with_id(app, "toggle", "Toggle Peekaboo", true, None::<&str>)?;
-            let bar_item = MenuItem::with_id(app, "bar", "Show / Hide Clear Glass Bar", true, None::<&str>)?;
-            let open_item = MenuItem::with_id(app, "open", "Open Controls", true, None::<&str>)?;
+            let toggle_item =
+                MenuItem::with_id(app, "toggle", "Toggle Peekaboo", true, None::<&str>)?;
+            let bar_item = MenuItem::with_id(
+                app,
+                "bar",
+                "Show / Hide Clear Glass Bar",
+                true,
+                None::<&str>,
+            )?;
+            let open_item =
+                MenuItem::with_id(app, "open", "Open Controls", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit (Restore Brightness)", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_item, &bar_item, &open_item, &sep, &quit_item])?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                "Quit (Restore Brightness)",
+                true,
+                None::<&str>,
+            )?;
+            let menu =
+                Menu::with_items(app, &[&toggle_item, &bar_item, &open_item, &sep, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::with_id("peekaboo-tray")
                 .menu(&menu)
@@ -840,7 +918,6 @@ pub fn run() {
                         if let Ok(mut s) = c.settings.lock() {
                             s.show_taskbar_bar = !s.show_taskbar_bar;
                         }
-                        reposition_taskbar_bar(app_handle, &c);
                         c.persist_settings();
                         c.emit_snapshot(app_handle);
                     }
@@ -848,9 +925,7 @@ pub fn run() {
                         toggle_flyout_window(app_handle, true);
                     }
                     "quit" => {
-                        let c = app_handle.state::<AppController>();
-                        c.cleanup_and_restore();
-                        app_handle.exit(0);
+                        request_clean_exit(app_handle);
                     }
                     _ => {}
                 })
@@ -875,11 +950,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("Failed to build Peekaboo application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            let ctrl = app_handle.state::<AppController>();
+            if !ctrl.quitting.load(Ordering::Relaxed) {
+                // Keep tray + native taskbar widget alive after lazy Flyout WebView2 destroys itself
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
+            let _ = app_handle.remove_tray_by_id("peekaboo-tray");
             let ctrl = app_handle.state::<AppController>();
             ctrl.cleanup_and_restore();
         }
+        _ => {}
     });
 }
 

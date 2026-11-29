@@ -30,6 +30,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Console",
   "Win32_Security",
   "Win32_Globalization",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Accessibility",
 ] }
 
 [profile.release]
