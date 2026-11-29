@@ -1,15 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for Peekaboo flyout and taskbar mini-bar windows",
-  "windows": ["flyout", "bar"],
+  "description": "Capabilities for Peekaboo lazy flyout window",
+  "windows": ["flyout"],
   "permissions": [
     "core:default",
     "core:window:allow-hide",
     "core:window:allow-show",
     "core:window:allow-set-focus",
-    "core:window:allow-start-dragging",
-    "core:window:allow-outer-position",
     "core:event:default",
     "global-shortcut:default"
   ]

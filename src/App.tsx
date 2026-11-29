@@ -3,16 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { Flyout } from "./components/Flyout";
-import { TaskbarBar } from "./components/TaskbarBar";
 import type { UiSnapshot } from "./types";
 
-function detectView(): "bar" | "flyout" {
-  const params = new URLSearchParams(window.location.search);
-  return params.get("view") === "bar" ? "bar" : "flyout";
-}
-
 export function App() {
-  const [view] = useState<"bar" | "flyout">(detectView);
   const [snapshot, setSnapshot] = useState<UiSnapshot | null>(null);
 
   useEffect(() => {
@@ -34,7 +27,6 @@ export function App() {
     };
   }, []);
 
-  // Synchronize HTML lang, dir (RTL/LTR), and bundled font family with active language
   const lang = snapshot?.settings.language ?? "ar";
   useEffect(() => {
     const html = document.documentElement;
@@ -46,9 +38,5 @@ export function App() {
     return null;
   }
 
-  return view === "bar" ? (
-    <TaskbarBar snapshot={snapshot} onUpdate={setSnapshot} />
-  ) : (
-    <Flyout snapshot={snapshot} onUpdate={setSnapshot} />
-  );
+  return <Flyout snapshot={snapshot} onUpdate={setSnapshot} />;
 }
