@@ -477,7 +477,7 @@ export function App() {
                   <div className="flex items-center justify-between text-[11.5px] mb-2">
                     <span className="font-medium text-white">{t.installFolder}</span>
                     <span className="text-[#98A2B3] tabular-nums">
-                      {t.freeSpace}: {freeGb} · {t.requiredSpace}
+                      {t.freeSpace}: <bdi>{freeGb}</bdi> · {t.requiredSpace}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -573,8 +573,12 @@ export function App() {
               <div className="flex flex-1 flex-col items-center justify-center gap-5 text-center">
                 <PeekabooMark className="h-14 w-14" />
                 <div>
-                  <h1 className="text-xl font-bold text-white">{t.installingTitle}</h1>
-                  <p className="mt-1 text-xs text-[#98A2B3]">{t.installingSubtitle}</p>
+                  <h1 className="text-xl font-bold text-white">
+                    {installError === null ? t.installingTitle : t.installFailed}
+                  </h1>
+                  {installError === null ? (
+                    <p className="mt-1 text-xs text-[#98A2B3]">{t.installingSubtitle}</p>
+                  ) : null}
                 </div>
 
                 <div className="w-full max-w-md">
@@ -597,14 +601,10 @@ export function App() {
                 {installError !== null ? (
                   <div
                     role="alert"
-                    className="w-full max-w-md rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200"
+                    dir="auto"
+                    className="w-full max-w-md break-words rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200"
                   >
-                    <p className="font-semibold">{t.installFailed}</p>
-                    {installError !== "" ? (
-                      <p dir="auto" className="mt-1 break-words">
-                        {installError}
-                      </p>
-                    ) : null}
+                    {installError}
                   </div>
                 ) : null}
               </div>

@@ -48,6 +48,7 @@ export interface InstallerCopy {
   zeroUacNote: string;
 }
 
+// \u2066 and \u2069 keep a path or a size left to right inside Arabic text
 export const COPY: Record<Lang, InstallerCopy> = {
   ar: {
     brand: "بيكابو",
@@ -64,7 +65,7 @@ export const COPY: Record<Lang, InstallerCopy> = {
     welcomeSubtitle:
       "أداة ويندوز فائقة الخفّة بلغة Rust لتعتيم الشاشات الثانوية وخفض سطوع الإضاءة الخلفية الحقيقي عبر DDC/CI بضغطة واحدة.",
     upgradeSubtitle:
-      "تم اكتشاف تثبيت سابق — الترقية تحفظ جميع إعداداتك واختصاراتك في %APPDATA%\\Peekaboo تلقائياً.",
+      "تم اكتشاف تثبيت سابق — الترقية تحفظ جميع إعداداتك واختصاراتك في \u2066%APPDATA%\\Peekaboo\u2069 تلقائياً.",
     expressInstall: "تثبيت سريع",
     expressUpgrade: "ترقية سريعة",
     customize: "تخصيص الخيارات",
@@ -86,13 +87,13 @@ export const COPY: Record<Lang, InstallerCopy> = {
     installFolder: "مجلد التثبيت",
     browse: "استعراض",
     freeSpace: "المساحة المتوفرة",
-    requiredSpace: "المطلوب ~10 MB",
+    requiredSpace: "المطلوب \u2066~10 MB\u2069",
     desktopShortcut: "إنشاء اختصار على سطح المكتب",
     startMenuShortcut: "إضافة إلى قائمة ابدأ",
     launchStartup: "تشغيل بيكابو تلقائياً مع ويندوز",
     cleanInstallTitle: "تثبيت نظيف (حذف الإعدادات السابقة)",
-    cleanInstallDesc: "يمسح %APPDATA%\\Peekaboo\\settings.json ويعيد الإعدادات الافتراضية.",
-    preserveBadge: "إعداداتك في %APPDATA%\\Peekaboo محفوظة",
+    cleanInstallDesc: "يمسح \u2066%APPDATA%\\Peekaboo\\settings.json\u2069 ويعيد الإعدادات الافتراضية.",
+    preserveBadge: "إعداداتك في \u2066%APPDATA%\\Peekaboo\u2069 محفوظة",
     back: "رجوع",
     installNow: "تثبيت الآن",
     installingTitle: "جارٍ تثبيت بيكابو…",
