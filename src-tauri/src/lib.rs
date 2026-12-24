@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -24,22 +24,29 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 
-use crate::brightness::{restore_all_now, BrightnessEngine, BrightnessSnapshotStore};
+use crate::brightness::{
+    restore_all_now, BrightnessEngine, BrightnessSnapshotStore, WindowsDdc,
+};
 use crate::dimmer::DimmerEngine;
 use crate::monitors::{enumerate_monitors, DisplayWatcher};
 use crate::state::{
     apply_blackout_change, apply_brightness_change, effective_baseline_pct, get_launch_on_startup,
-    load_settings_from, reconcile_target_monitors, save_settings_to, set_launch_on_startup,
-    settings_file_path, AppSettings, Language, MonitorBounds, MonitorInfo, UiSnapshot,
+    installer_language, load_settings_from, reconcile_target_monitors, safe_blackout_pct,
+    save_settings_to, set_launch_on_startup, settings_file_path, AppSettings, Language,
+    MonitorBounds, MonitorInfo, UiSnapshot,
 };
-use crate::taskbar_widget::{TaskbarWidget, WidgetEvent, WidgetViewState};
+use crate::taskbar_widget::{
+    post_to_running_copy, TaskbarWidget, WidgetEvent, WidgetViewState, WM_WIDGET_OPEN_CONTROLS,
+};
 use crate::window_fx::{
-    apply_clear_glass, apply_flyout_styles, compute_flyout_position, probe_taskbar_geometry,
+    apply_clear_glass, apply_flyout_styles, compute_flyout_position, compute_flyout_size,
+    probe_taskbar_geometry, FLYOUT_HWND,
 };
 
 const FLYOUT_WIDTH_LOGICAL: f64 = 356.0;
-const FLYOUT_HEIGHT_LOGICAL: f64 = 544.0;
+const FLYOUT_HEIGHT_LOGICAL: f64 = 552.0;
 const FLYOUT_IDLE_DESTROY_SECS: u64 = 15;
 
 // 0xAABBGGRR tint for Flyout Windows Acrylic glass
@@ -49,9 +56,17 @@ static GLOBAL_SNAPSHOT_STORE: OnceLock<Arc<Mutex<BrightnessSnapshotStore>>> = On
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     if let Some(store) = GLOBAL_SNAPSHOT_STORE.get() {
-        restore_all_now(store);
+        restore_all_now(store, &WindowsDdc);
     }
     0
+}
+
+/// Original brightness levels of dimmed displays, including any left by a copy that was killed.
+fn open_snapshot_store() -> BrightnessSnapshotStore {
+    match settings_file_path() {
+        Some(p) => BrightnessSnapshotStore::with_journal(p.with_file_name("brightness-restore.json")),
+        None => BrightnessSnapshotStore::new(),
+    }
 }
 
 pub struct AppController {
@@ -67,17 +82,33 @@ pub struct AppController {
     last_flyout_blur: Mutex<Option<Instant>>,
     flyout_hide_gen: Arc<AtomicU64>,
     quitting: Arc<AtomicBool>,
+    tray_items: Mutex<Vec<(MenuItem<tauri::Wry>, TrayText)>>,
+}
+
+/// A tray menu label in Arabic and English.
+type TrayText = (&'static str, &'static str);
+
+const TRAY_TOGGLE: TrayText = ("تشغيل التعتيم أو إيقافه", "Toggle Peekaboo");
+const TRAY_BAR: TrayText = ("إظهار الشريط الزجاجي أو إخفاؤه", "Show / Hide Clear Glass Bar");
+const TRAY_OPEN: TrayText = ("فتح لوحة التحكم", "Open Controls");
+const TRAY_QUIT: TrayText = ("خروج واستعادة السطوع", "Quit (Restore Brightness)");
+
+fn tray_label(text: TrayText, language: Language) -> &'static str {
+    match language {
+        Language::Ar => text.0,
+        Language::En => text.1,
+    }
 }
 
 impl AppController {
     fn new() -> Self {
-        let store = Arc::new(Mutex::new(BrightnessSnapshotStore::new()));
+        let store = Arc::new(Mutex::new(open_snapshot_store()));
         let _ = GLOBAL_SNAPSHOT_STORE.set(Arc::clone(&store));
 
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Some(s) = GLOBAL_SNAPSHOT_STORE.get() {
-                restore_all_now(s);
+                restore_all_now(s, &WindowsDdc);
             }
             prev_hook(info);
         }));
@@ -86,9 +117,16 @@ impl AppController {
             SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         }
 
-        let mut settings = settings_file_path()
-            .map(|p| load_settings_from(&p))
-            .unwrap_or_default();
+        let mut settings = match settings_file_path() {
+            Some(p) if p.exists() => load_settings_from(&p),
+            _ => AppSettings {
+                language: std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| installer_language(exe.parent()?))
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        };
 
         let enumerated = enumerate_monitors(&store);
         let monitors: Vec<MonitorInfo> = enumerated.into_iter().map(|m| m.info).collect();
@@ -104,7 +142,7 @@ impl AppController {
             settings: Mutex::new(settings),
             monitors: Mutex::new(monitors),
             dimmer: DimmerEngine::new(),
-            brightness: BrightnessEngine::new(store.clone()),
+            brightness: BrightnessEngine::new(store.clone(), Arc::new(WindowsDdc)),
             snapshot_store: store,
             hotkey_error: Mutex::new(None),
             watcher: Mutex::new(None),
@@ -113,9 +151,10 @@ impl AppController {
             last_flyout_blur: Mutex::new(None),
             flyout_hide_gen: Arc::new(AtomicU64::new(0)),
             quitting: Arc::new(AtomicBool::new(false)),
+            tray_items: Mutex::new(Vec::new()),
         };
 
-        controller.apply_outputs(None);
+        controller.apply_outputs();
         controller
     }
 
@@ -184,12 +223,12 @@ impl AppController {
         }
     }
 
-    fn apply_outputs(&self, removed_monitor_ids: Option<Vec<String>>) {
-        let settings = match self.settings.lock() {
-            Ok(g) => g.clone(),
-            Err(_) => return,
+    fn apply_outputs(&self) {
+        // Held until the end, so changes from different threads reach the engines in order
+        let Ok(monitors) = self.monitors.lock() else {
+            return;
         };
-        let monitors = match self.monitors.lock() {
+        let settings = match self.settings.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
@@ -206,14 +245,16 @@ impl AppController {
             .map(|m| (m.id.clone(), m.bounds))
             .collect();
 
-        self.dimmer
-            .update(overlay_targets, settings.enabled, settings.blackout_pct);
+        self.dimmer.update(
+            overlay_targets,
+            settings.enabled,
+            safe_blackout_pct(settings.blackout_pct, &monitors, &settings.target_monitors),
+        );
 
-        if let Some(removed) = removed_monitor_ids {
-            if !removed.is_empty() {
-                self.brightness.restore_monitors(removed);
-            }
-        }
+        // Does nothing for displays that were not dimmed. Covers one that was deselected while it
+        // was unplugged and has just come back.
+        let deselected = monitors.iter().filter(|m| !target_set.contains(m.id.as_str()));
+        self.brightness.restore_monitors(deselected.map(|m| m.id.clone()).collect());
 
         if !settings.enabled || !settings.hardware_brightness_enabled {
             self.brightness.restore_all_async();
@@ -259,12 +300,6 @@ impl AppController {
             .map(|m| m.info)
             .collect();
 
-        let prev_targets: HashSet<String> = self
-            .settings
-            .lock()
-            .map(|s| s.target_monitors.iter().cloned().collect())
-            .unwrap_or_default();
-
         if let Ok(mut mon_guard) = self.monitors.lock() {
             *mon_guard = fresh.clone();
         }
@@ -272,14 +307,7 @@ impl AppController {
             reconcile_target_monitors(&mut set_guard, &fresh);
         }
 
-        let new_targets: HashSet<String> = self
-            .settings
-            .lock()
-            .map(|s| s.target_monitors.iter().cloned().collect())
-            .unwrap_or_default();
-
-        let removed: Vec<String> = prev_targets.difference(&new_targets).cloned().collect();
-        self.apply_outputs(Some(removed));
+        self.apply_outputs();
         self.persist_settings();
         if let Ok(guard) = self.bar_widget.lock() {
             if let Some(widget) = guard.as_ref() {
@@ -291,19 +319,18 @@ impl AppController {
 
     fn cleanup_and_restore(&self) {
         self.persist_settings();
-        if let Ok(mut b) = self.bar_widget.lock() {
-            if let Some(widget) = b.take() {
-                widget.shutdown();
-            }
-        }
-        if let Ok(mut w) = self.watcher.lock() {
-            if let Some(mut watcher) = w.take() {
-                watcher.shutdown();
-            }
-        }
-        self.dimmer.shutdown();
-        self.brightness.restore_all_sync();
+        // First, so that nothing below can keep the displays dimmed
         self.brightness.shutdown();
+        self.dimmer.shutdown();
+        // Taken out of the lock before waiting: their threads use the same lock while they finish
+        let widget = self.bar_widget.lock().ok().and_then(|mut g| g.take());
+        if let Some(widget) = widget {
+            widget.shutdown();
+        }
+        let watcher = self.watcher.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut watcher) = watcher {
+            watcher.shutdown();
+        }
     }
 }
 
@@ -324,50 +351,44 @@ pub fn parse_hotkey_shortcut(combo: &str) -> Result<Shortcut, String> {
     Shortcut::from_str(&normalized).map_err(|e| format!("Invalid shortcut '{combo}': {e}"))
 }
 
-fn register_global_hotkey(app: &AppHandle, combo: &str) -> Result<(), String> {
+/// The shortcut to give up once `new` is registered.
+fn replaced_shortcut(new: Shortcut, previous: Option<&str>) -> Option<Shortcut> {
+    previous
+        .and_then(|p| parse_hotkey_shortcut(p).ok())
+        .filter(|old| *old != new)
+}
+
+/// Registers `combo` first and only then drops the old one, so a combo that is taken by another
+/// app does not leave the user without any.
+fn register_global_hotkey(app: &AppHandle, combo: &str, previous: Option<&str>) -> Result<(), String> {
     let shortcut = parse_hotkey_shortcut(combo)?;
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
+    if gs.is_registered(shortcut) {
+        return Ok(());
+    }
     gs.on_shortcut(shortcut, |app_handle, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let ctrl = app_handle.state::<AppController>();
             if let Ok(mut s) = ctrl.settings.lock() {
                 s.enabled = !s.enabled;
             }
-            ctrl.apply_outputs(None);
+            ctrl.apply_outputs();
             ctrl.persist_settings();
             ctrl.emit_snapshot(app_handle);
         }
     })
-    .map_err(|e| format!("Could not register '{combo}': {e}"))
-}
-
-fn physical_window_size(
-    win: &WebviewWindow,
-    logical_w: f64,
-    logical_h: f64,
-    scale: f64,
-) -> (i32, i32) {
-    if let Ok(sz) = win.outer_size() {
-        if sz.width > 0 && sz.height > 0 {
-            return (sz.width as i32, sz.height as i32);
-        }
+    .map_err(|e| format!("Could not register '{combo}': {e}"))?;
+    if let Some(old) = replaced_shortcut(shortcut, previous) {
+        let _ = gs.unregister(old);
     }
-    (
-        (logical_w * scale).round() as i32,
-        (logical_h * scale).round() as i32,
-    )
+    Ok(())
 }
 
 fn position_flyout_window(flyout: &WebviewWindow) {
     let geom = probe_taskbar_geometry();
-    let (phys_w, phys_h) = physical_window_size(
-        flyout,
-        FLYOUT_WIDTH_LOGICAL,
-        FLYOUT_HEIGHT_LOGICAL,
-        geom.dpi_scale,
-    );
-    let (x, y) = compute_flyout_position(&geom, phys_w, phys_h);
+    let (w, h) = compute_flyout_size(&geom, FLYOUT_WIDTH_LOGICAL, FLYOUT_HEIGHT_LOGICAL);
+    let (x, y) = compute_flyout_position(&geom, w, h);
+    let _ = flyout.set_size(PhysicalSize::new(w as u32, h as u32));
     let _ = flyout.set_position(PhysicalPosition::new(x, y));
 }
 
@@ -445,12 +466,16 @@ fn ensure_and_show_flyout(app: &AppHandle) {
             let hwnd = raw.0 as HWND;
             apply_flyout_styles(hwnd);
             apply_clear_glass(hwnd, FLYOUT_GLASS_TINT);
+            FLYOUT_HWND.store(hwnd as isize, Ordering::Relaxed);
         }
         position_flyout_window(&flyout);
 
         let flyout_clone = flyout.clone();
         let app_for_blur = app.clone();
         flyout.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event {
+                FLYOUT_HWND.store(0, Ordering::Relaxed);
+            }
             if let WindowEvent::Focused(false) = event {
                 if let Ok(mut guard) = app_for_blur
                     .state::<AppController>()
@@ -521,7 +546,7 @@ fn apply_blackout_pct(app: &AppHandle, pct: u8) -> UiSnapshot {
             s.enabled = true;
         }
     }
-    ctrl.apply_outputs(None);
+    ctrl.apply_outputs();
     ctrl.persist_settings_throttled();
     ctrl.emit_snapshot(app)
 }
@@ -538,13 +563,13 @@ fn apply_quick_delta_internal(app: &AppHandle, delta: i16) -> UiSnapshot {
         effective_baseline_pct(&monitors, &targets)
     };
     if let Ok(mut s) = ctrl.settings.lock() {
-        let next = (s.blackout_pct as i16 + delta).clamp(0, 100) as u8;
+        let next = (s.blackout_pct as i16).saturating_add(delta).clamp(0, 100) as u8;
         apply_blackout_change(&mut s, next, baseline);
         if next > 0 && !s.enabled {
             s.enabled = true;
         }
     }
-    ctrl.apply_outputs(None);
+    ctrl.apply_outputs();
     ctrl.persist_settings_throttled();
     ctrl.emit_snapshot(app)
 }
@@ -554,7 +579,8 @@ fn get_state(ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
     ctrl.snapshot()
 }
 
-#[tauri::command]
+/// Off the UI thread: asking every display over DDC/CI can take seconds.
+#[tauri::command(async)]
 fn refresh_monitors_cmd(app: AppHandle, ctrl: tauri::State<'_, AppController>) -> UiSnapshot {
     ctrl.refresh_monitors(&app)
 }
@@ -568,7 +594,7 @@ fn set_enabled(
     if let Ok(mut s) = ctrl.settings.lock() {
         s.enabled = enabled;
     }
-    ctrl.apply_outputs(None);
+    ctrl.apply_outputs();
     ctrl.persist_settings();
     ctrl.emit_snapshot(&app)
 }
@@ -599,7 +625,7 @@ fn set_hardware_brightness(
             s.enabled = true;
         }
     }
-    ctrl.apply_outputs(None);
+    ctrl.apply_outputs();
     ctrl.persist_settings_throttled();
     ctrl.emit_snapshot(&app)
 }
@@ -631,7 +657,7 @@ fn set_linked(
                 state::linked_brightness_from_dim(s.blackout_pct, baseline);
         }
     }
-    ctrl.apply_outputs(None);
+    ctrl.apply_outputs();
     ctrl.persist_settings();
     ctrl.emit_snapshot(&app)
 }
@@ -645,7 +671,7 @@ fn set_hardware_brightness_enabled(
     if let Ok(mut s) = ctrl.settings.lock() {
         s.hardware_brightness_enabled = enabled;
     }
-    ctrl.apply_outputs(None);
+    ctrl.apply_outputs();
     ctrl.persist_settings();
     ctrl.emit_snapshot(&app)
 }
@@ -662,17 +688,15 @@ fn toggle_target_monitor(
         .map(|mons| mons.iter().any(|m| m.id == monitor_id))
         .unwrap_or(false);
 
-    let mut removed = Vec::new();
     if let Ok(mut s) = ctrl.settings.lock() {
         if let Some(pos) = s.target_monitors.iter().position(|id| id == &monitor_id) {
             s.target_monitors.remove(pos);
-            removed.push(monitor_id);
         } else if valid_monitor {
             s.target_monitors.push(monitor_id);
         }
         s.targets_initialized = true;
     }
-    ctrl.apply_outputs(Some(removed));
+    ctrl.apply_outputs();
     ctrl.persist_settings();
     ctrl.emit_snapshot(&app)
 }
@@ -685,6 +709,11 @@ fn set_language(
 ) -> UiSnapshot {
     if let Ok(mut s) = ctrl.settings.lock() {
         s.language = language;
+    }
+    if let Ok(items) = ctrl.tray_items.lock() {
+        for (item, text) in items.iter() {
+            let _ = item.set_text(tray_label(*text, language));
+        }
     }
     ctrl.persist_settings();
     ctrl.emit_snapshot(&app)
@@ -713,7 +742,8 @@ fn set_hotkey(
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err("Invalid shortcut length".to_string());
     }
-    register_global_hotkey(&app, trimmed)?;
+    let previous = ctrl.settings.lock().ok().map(|s| s.hotkey.clone());
+    register_global_hotkey(&app, trimmed, previous.as_deref())?;
     if let Ok(mut s) = ctrl.settings.lock() {
         s.hotkey = trimmed.to_string();
     }
@@ -769,12 +799,27 @@ fn acquire_single_instance_mutex() -> bool {
 }
 
 pub fn run() {
+    // Used by the uninstaller: closes the running copy the normal way, which restores brightness
+    if std::env::args().any(|a| a == "--quit") {
+        post_to_running_copy(WM_CLOSE);
+        for _ in 0..100 {
+            if acquire_single_instance_mutex() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Does nothing after a normal exit; one that was killed or hangs left displays dimmed
+        restore_all_now(&Mutex::new(open_snapshot_store()), &WindowsDdc);
+        return;
+    }
+
     // Enable Per-Monitor V2 DPI awareness BEFORE initial monitor enumeration
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
     if !acquire_single_instance_mutex() {
+        post_to_running_copy(WM_WIDGET_OPEN_CONTROLS);
         return;
     }
 
@@ -813,7 +858,7 @@ pub fn run() {
                     if let Ok(mut s) = c.settings.lock() {
                         s.enabled = !s.enabled;
                     }
-                    c.apply_outputs(None);
+                    c.apply_outputs();
                     c.persist_settings();
                     c.emit_snapshot(&widget_handle);
                 }
@@ -823,10 +868,11 @@ pub fn run() {
                 WidgetEvent::AdjustDelta(delta) => {
                     let _ = apply_quick_delta_internal(&widget_handle, delta);
                 }
-                WidgetEvent::ToggleFlyout => {
+                WidgetEvent::ToggleFlyout | WidgetEvent::OpenFlyout => {
+                    let force_open = matches!(event, WidgetEvent::OpenFlyout);
                     let h = widget_handle.clone();
                     let _ = widget_handle.run_on_main_thread(move || {
-                        toggle_flyout_window(&h, false);
+                        toggle_flyout_window(&h, force_open);
                     });
                 }
                 WidgetEvent::SaveOffsetX(offset) => {
@@ -855,12 +901,12 @@ pub fn run() {
             }
 
             // Register global hotkey
-            let hotkey = ctrl
+            let (hotkey, language) = ctrl
                 .settings
                 .lock()
-                .map(|s| s.hotkey.clone())
-                .unwrap_or_else(|_| AppSettings::default().hotkey);
-            if let Err(err) = register_global_hotkey(&handle, &hotkey) {
+                .map(|s| (s.hotkey.clone(), s.language))
+                .unwrap_or_else(|_| (AppSettings::default().hotkey, Language::default()));
+            if let Err(err) = register_global_hotkey(&handle, &hotkey, None) {
                 if let Ok(mut guard) = ctrl.hotkey_error.lock() {
                     *guard = Some(err);
                 }
@@ -877,27 +923,24 @@ pub fn run() {
             }
 
             // Build System Tray icon & menu
-            let toggle_item =
-                MenuItem::with_id(app, "toggle", "Toggle Peekaboo", true, None::<&str>)?;
-            let bar_item = MenuItem::with_id(
-                app,
-                "bar",
-                "Show / Hide Clear Glass Bar",
-                true,
-                None::<&str>,
-            )?;
-            let open_item =
-                MenuItem::with_id(app, "open", "Open Controls", true, None::<&str>)?;
+            let item = |id: &str, text: TrayText| {
+                MenuItem::with_id(app, id, tray_label(text, language), true, None::<&str>)
+            };
+            let toggle_item = item("toggle", TRAY_TOGGLE)?;
+            let bar_item = item("bar", TRAY_BAR)?;
+            let open_item = item("open", TRAY_OPEN)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(
-                app,
-                "quit",
-                "Quit (Restore Brightness)",
-                true,
-                None::<&str>,
-            )?;
+            let quit_item = item("quit", TRAY_QUIT)?;
             let menu =
                 Menu::with_items(app, &[&toggle_item, &bar_item, &open_item, &sep, &quit_item])?;
+            if let Ok(mut items) = ctrl.tray_items.lock() {
+                *items = vec![
+                    (toggle_item, TRAY_TOGGLE),
+                    (bar_item, TRAY_BAR),
+                    (open_item, TRAY_OPEN),
+                    (quit_item, TRAY_QUIT),
+                ];
+            }
 
             let mut tray_builder = TrayIconBuilder::with_id("peekaboo-tray")
                 .menu(&menu)
@@ -909,7 +952,7 @@ pub fn run() {
                         if let Ok(mut s) = c.settings.lock() {
                             s.enabled = !s.enabled;
                         }
-                        c.apply_outputs(None);
+                        c.apply_outputs();
                         c.persist_settings();
                         c.emit_snapshot(app_handle);
                     }
@@ -976,9 +1019,48 @@ mod tests {
         assert!(parse_hotkey_shortcut("Control+Alt+KeyD").is_ok());
         assert!(parse_hotkey_shortcut("Control+Shift+Digit1").is_ok());
         assert!(parse_hotkey_shortcut("Alt+F9").is_ok());
+        for bad in ["", "+", "Control+Alt", "Control+Alt+KeyDD", "None"] {
+            assert!(parse_hotkey_shortcut(bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
+    fn every_hotkey_the_controls_can_record_is_accepted() {
+        // Same list as buildPhysicalHotkey in src/i18n.ts
+        let keys = ('A'..='Z')
+            .map(|c| format!("Key{c}"))
+            .chain((0..=9).map(|n| format!("Digit{n}")))
+            .chain((1..=12).map(|n| format!("F{n}")))
+            .chain(["Space", "Backquote", "Minus", "Equal"].map(String::from));
+        for key in keys {
+            for mods in ["Control", "Alt", "Meta", "Control+Alt+Shift"] {
+                let combo = format!("{mods}+{key}");
+                assert!(parse_hotkey_shortcut(&combo).is_ok(), "{combo}");
+            }
+        }
+    }
+
+    #[test]
+    fn recording_the_same_hotkey_again_keeps_it() {
+        let new = parse_hotkey_shortcut("Control+Alt+KeyD").unwrap();
+        assert_eq!(replaced_shortcut(new, Some("Control+Alt+KeyD")), None);
+        assert_eq!(replaced_shortcut(new, None), None);
+        assert_eq!(replaced_shortcut(new, Some("broken")), None);
+        let old = parse_hotkey_shortcut("Alt+F9").unwrap();
+        assert_eq!(replaced_shortcut(new, Some("Alt+F9")), Some(old));
+    }
+
+    #[test]
+    fn tray_menu_has_both_languages() {
+        for text in [TRAY_TOGGLE, TRAY_BAR, TRAY_OPEN, TRAY_QUIT] {
+            let arabic = tray_label(text, Language::Ar);
+            assert!(arabic.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)), "{arabic}");
+            assert!(tray_label(text, Language::En).is_ascii());
+        }
+    }
+
+    #[test]
+    #[ignore = "asks the real displays over DDC/CI (read only)"]
     fn live_monitor_enumeration_does_not_panic() {
         let store = Arc::new(Mutex::new(BrightnessSnapshotStore::new()));
         let mons = enumerate_monitors(&store);

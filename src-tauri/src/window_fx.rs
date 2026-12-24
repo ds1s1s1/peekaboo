@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
@@ -12,9 +13,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    FindWindowExW, FindWindowW, GetAncestor, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW,
+    SetWindowPos, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_TOPMOST, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[repr(C)]
@@ -67,6 +68,30 @@ impl From<RECT> for RectPx {
             top: r.top,
             right: r.right,
             bottom: r.bottom,
+        }
+    }
+}
+
+/// Our own windows. The blackout is placed under them, so the controls stay visible on a covered display.
+pub(crate) static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+pub(crate) static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn raise_own_windows() {
+    for slot in [&WIDGET_HWND, &FLYOUT_HWND] {
+        let hwnd = slot.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                SetWindowPos(
+                    hwnd as HWND,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    // Async: the window belongs to a thread that may be waiting for the caller
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
         }
     }
 }
@@ -197,6 +222,53 @@ pub fn probe_taskbar_geometry() -> TaskbarGeometry {
     }
 }
 
+impl TaskbarGeometry {
+    /// Docked to the left or right edge (Windows 10).
+    pub fn is_vertical(&self) -> bool {
+        self.taskbar.height() > self.taskbar.width()
+    }
+
+    /// False while auto-hide keeps the taskbar slid out, with only a thin line left on screen.
+    fn is_slid_in(&self) -> bool {
+        let (tb, mon) = (self.taskbar, self.monitor);
+        let (shown, full) = if self.is_vertical() {
+            (tb.right.min(mon.right) - tb.left.max(mon.left), tb.width())
+        } else {
+            (tb.bottom.min(mon.bottom) - tb.top.max(mon.top), tb.height())
+        };
+        shown * 2 > full
+    }
+}
+
+/// Whether the taskbar can be seen: not slid out by auto-hide and not under a full-screen window.
+pub(crate) fn taskbar_on_screen(geom: &TaskbarGeometry) -> bool {
+    let _dpi_guard = PerMonitorDpiGuard::enter();
+    if !geom.is_slid_in() {
+        return false;
+    }
+    let tb = geom.taskbar;
+    unsafe {
+        let tray = FindWindowW(to_wide_null("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if tray.is_null() {
+            return true;
+        }
+        // Several points, as other tools may sit on part of the taskbar. Covered means every one is.
+        let mut covered = false;
+        for i in 1..=5 {
+            let point = POINT {
+                x: tb.left + tb.width() * i / 6,
+                y: tb.top + tb.height() * i / 6,
+            };
+            let hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            if hit == tray {
+                return true;
+            }
+            covered |= !hit.is_null() && hit as isize != WIDGET_HWND.load(Ordering::Relaxed);
+        }
+        !covered
+    }
+}
+
 fn derive_taskbar_from_workarea(monitor: RectPx, work: RectPx, dpi_scale: f64) -> RectPx {
     if monitor.bottom > work.bottom {
         RectPx {
@@ -211,6 +283,16 @@ fn derive_taskbar_from_workarea(monitor: RectPx, work: RectPx, dpi_scale: f64) -
             top: monitor.top,
             right: monitor.right,
             bottom: work.top,
+        }
+    } else if work.left > monitor.left {
+        RectPx {
+            right: work.left,
+            ..monitor
+        }
+    } else if work.right < monitor.right {
+        RectPx {
+            left: work.right,
+            ..monitor
         }
     } else {
         let fallback_h = (48.0 * dpi_scale).round() as i32;
@@ -233,13 +315,25 @@ pub fn compute_taskbar_bar_position(
     let tb = geom.taskbar;
     let pad_x = (4.0 * geom.dpi_scale).round() as i32;
 
+    if geom.is_vertical() {
+        // Wider than the taskbar, so keep it on the same monitor, just above the tray
+        let mon = geom.monitor;
+        let gap = (12.0 * geom.dpi_scale).round() as i32;
+        let min_x = mon.left + pad_x;
+        let x = (tb.left + (tb.width() - phys_w) / 2)
+            .clamp(min_x, (mon.right - phys_w - pad_x).max(min_x));
+        let y = (geom.tray_notify.top - phys_h - gap)
+            .clamp(tb.top, (tb.bottom - phys_h).max(tb.top));
+        return (x, y);
+    }
+
     let max_x = (tb.right - phys_w - pad_x).max(tb.left + pad_x);
     let raw_x = match saved_offset_x {
         Some(offset) => {
             if geom.is_rtl {
-                tb.left + offset
+                tb.left.saturating_add(offset)
             } else {
-                tb.right - phys_w - offset
+                (tb.right - phys_w).saturating_sub(offset)
             }
         }
         None => {
@@ -270,6 +364,15 @@ pub fn bar_x_to_offset(geom: &TaskbarGeometry, x: i32, phys_w: i32) -> i32 {
     } else {
         tb.right - phys_w - clamped_x
     }
+}
+
+/// Physical flyout size, shortened to fit the work area on small or highly scaled screens.
+pub fn compute_flyout_size(geom: &TaskbarGeometry, logical_w: f64, logical_h: f64) -> (i32, i32) {
+    let margin = (12.0 * geom.dpi_scale).round() as i32;
+    let w = (logical_w * geom.dpi_scale).round() as i32;
+    let h = (logical_h * geom.dpi_scale).round() as i32;
+    let fits = geom.work.height() - 2 * margin;
+    (w, if fits > 0 { h.min(fits) } else { h })
 }
 
 /// Computes physical `(x, y)` for the Flyout anchored to the detected RTL/LTR tray side,
@@ -515,6 +618,99 @@ mod tests {
             assert!(lbx + phys_w <= ltr.tray_notify.left);
             assert!(lby >= ltr.taskbar.top);
             assert!(lby + phys_h <= ltr.taskbar.bottom);
+        }
+    }
+
+    fn vertical_geom(on_right: bool) -> TaskbarGeometry {
+        let monitor = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let taskbar = if on_right {
+            RectPx { left: 1858, ..monitor }
+        } else {
+            RectPx { right: 62, ..monitor }
+        };
+        TaskbarGeometry {
+            monitor,
+            work: if on_right {
+                RectPx { right: 1858, ..monitor }
+            } else {
+                RectPx { left: 62, ..monitor }
+            },
+            taskbar,
+            tray_notify: RectPx { top: 900, ..taskbar },
+            dpi_scale: 1.0,
+            is_rtl: !on_right,
+        }
+    }
+
+    #[test]
+    fn bar_stays_on_the_monitor_with_a_taskbar_on_the_side() {
+        for on_right in [false, true] {
+            let geom = vertical_geom(on_right);
+            let (x, y) = compute_taskbar_bar_position(&geom, 168, 32, Some(300));
+            assert!(x >= 0 && x + 168 <= 1920, "x={x} on_right={on_right}");
+            assert!(y + 32 <= geom.tray_notify.top, "covers the tray: y={y}");
+        }
+    }
+
+    #[test]
+    fn taskbar_edge_is_found_from_the_work_area_on_all_four_sides() {
+        let monitor = RectPx { left: 100, top: 50, right: 2020, bottom: 1130 };
+        for (work, expected) in [
+            (RectPx { bottom: 1090, ..monitor }, RectPx { top: 1090, ..monitor }),
+            (RectPx { top: 90, ..monitor }, RectPx { bottom: 90, ..monitor }),
+            (RectPx { left: 162, ..monitor }, RectPx { right: 162, ..monitor }),
+            (RectPx { right: 1958, ..monitor }, RectPx { left: 1958, ..monitor }),
+            // Auto-hide: the work area is the whole monitor
+            (monitor, RectPx { top: 1082, ..monitor }),
+        ] {
+            assert_eq!(derive_taskbar_from_workarea(monitor, work, 1.0), expected);
+        }
+    }
+
+    #[test]
+    fn auto_hidden_taskbar_counts_as_off_screen() {
+        let shown = ltr_geom(1920, 1080, 1.0);
+        assert!(shown.is_slid_in());
+        let bottom = RectPx { top: 1078, bottom: 1126, ..shown.taskbar };
+        assert!(!TaskbarGeometry { taskbar: bottom, ..shown }.is_slid_in());
+        let top = RectPx { top: -46, bottom: 2, ..shown.taskbar };
+        assert!(!TaskbarGeometry { taskbar: top, ..shown }.is_slid_in());
+
+        let side = vertical_geom(false);
+        assert!(side.is_slid_in());
+        let left = RectPx { left: -60, right: 2, ..side.taskbar };
+        assert!(!TaskbarGeometry { taskbar: left, ..side }.is_slid_in());
+    }
+
+    #[test]
+    fn flyout_fits_small_and_highly_scaled_screens() {
+        for (w, h, scale) in [
+            (1366, 768, 1.0),
+            (1366, 768, 1.5),
+            (1920, 1080, 2.0),
+            (1920, 1200, 2.0),
+            (2560, 1440, 3.0),
+            (3840, 2160, 3.0),
+            (7680, 4320, 2.0),
+        ] {
+            for geom in [ltr_geom(w, h, scale), rtl_geom(w, h, scale)] {
+                let (fw, fh) = compute_flyout_size(&geom, 356.0, 544.0);
+                let (x, y) = compute_flyout_position(&geom, fw, fh);
+                let work = geom.work;
+                assert!(x >= work.left && x + fw <= work.right, "{w}x{h}@{scale}: x={x}");
+                assert!(y >= work.top && y + fh <= work.bottom, "{w}x{h}@{scale}: y={y} h={fh}");
+            }
+        }
+        assert_eq!(compute_flyout_size(&ltr_geom(1920, 1080, 1.0), 356.0, 544.0), (356, 544));
+    }
+
+    #[test]
+    fn a_damaged_bar_offset_cannot_push_the_bar_off_the_taskbar() {
+        for geom in [ltr_geom(1920, 1080, 1.0), rtl_geom(1920, 1080, 1.0)] {
+            for offset in [i32::MIN, -5000, 0, 5000, i32::MAX] {
+                let (x, _) = compute_taskbar_bar_position(&geom, 168, 32, Some(offset));
+                assert!(x >= 0 && x + 168 <= 1920, "offset {offset} gave x={x}");
+            }
         }
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
@@ -20,9 +20,9 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WNDCLASSEXW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage, MSG, WM_APP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::brightness::{probe_hmonitor_ddc, BrightnessSnapshotStore};
@@ -42,8 +42,15 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
-/// Queries Windows DisplayConfig to map GDI device names (`\\.\DISPLAY1`) to EDID friendly names.
-fn query_friendly_monitor_names() -> HashMap<String, String> {
+struct DisplayTarget {
+    friendly_name: String,
+    /// `\\?\DISPLAY#<model>#<connection>#...`: stays with the physical display across reboots
+    /// and re-ordering, unlike the GDI name.
+    device_path: String,
+}
+
+/// Queries Windows DisplayConfig for the display behind each GDI device name (`\\.\DISPLAY1`).
+fn query_display_targets() -> HashMap<String, DisplayTarget> {
     let mut map = HashMap::new();
     unsafe {
         let mut path_count: u32 = 0;
@@ -97,17 +104,26 @@ fn query_friendly_monitor_names() -> HashMap<String, String> {
             if DisplayConfigGetDeviceInfo(&mut tgt_name.header) != 0 {
                 continue;
             }
-            let friendly = wide_buf_to_string(&tgt_name.monitorFriendlyDeviceName);
-            if !friendly.is_empty() {
-                map.insert(gdi_name, friendly);
-            }
+            // Cloned displays share one GDI name; the first one stands for the group
+            map.entry(gdi_name).or_insert_with(|| DisplayTarget {
+                friendly_name: wide_buf_to_string(&tgt_name.monitorFriendlyDeviceName),
+                device_path: wide_buf_to_string(&tgt_name.monitorDevicePath),
+            });
         }
     }
     map
 }
 
+/// The id kept in settings: the device path, or the GDI name when Windows does not give one.
+fn stable_id(gdi_name: &str, targets: &HashMap<String, DisplayTarget>) -> String {
+    match targets.get(gdi_name) {
+        Some(t) if !t.device_path.is_empty() => t.device_path.clone(),
+        _ => gdi_name.to_string(),
+    }
+}
+
 struct EnumContext {
-    friendly_names: HashMap<String, String>,
+    targets: HashMap<String, DisplayTarget>,
     baselines: HashMap<String, u8>,
     results: Vec<EnumeratedMonitor>,
 }
@@ -146,21 +162,19 @@ unsafe extern "system" fn enum_monitor_proc(
         .unwrap_or(&device_name)
         .to_string();
     let friendly_name = ctx
-        .friendly_names
+        .targets
         .get(&device_name)
-        .cloned()
+        .map(|t| t.friendly_name.clone())
+        .filter(|name| !name.is_empty())
         .unwrap_or(fallback_name);
+    let id = stable_id(&device_name, &ctx.targets);
 
-    let probe = probe_hmonitor_ddc(hmonitor);
-    let baseline = ctx
-        .baselines
-        .get(&device_name)
-        .copied()
-        .or(probe.current_pct);
+    let current_pct = probe_hmonitor_ddc(hmonitor);
+    let baseline = ctx.baselines.get(&id).copied().or(current_pct);
 
     ctx.results.push(EnumeratedMonitor {
         info: MonitorInfo {
-            id: device_name.clone(),
+            id,
             device_name,
             friendly_name,
             width,
@@ -173,8 +187,9 @@ unsafe extern "system" fn enum_monitor_proc(
                 height,
             },
             is_primary,
-            supports_ddc: probe.supports_ddc,
-            current_hardware_brightness: probe.current_pct,
+            // One we have dimmed before does support it, even if it is still waking up
+            supports_ddc: baseline.is_some(),
+            current_hardware_brightness: current_pct,
             baseline_brightness: baseline,
         },
         hmonitor: hmonitor as isize,
@@ -215,7 +230,7 @@ pub fn enumerate_monitors(snapshot_store: &Arc<Mutex<BrightnessSnapshotStore>>) 
         .unwrap_or_default();
 
     let mut ctx = EnumContext {
-        friendly_names: query_friendly_monitor_names(),
+        targets: query_display_targets(),
         baselines,
         results: Vec::new(),
     };
@@ -244,6 +259,7 @@ pub fn enumerate_monitors(snapshot_store: &Arc<Mutex<BrightnessSnapshotStore>>) 
 pub fn find_hmonitors_by_id() -> HashMap<String, HMONITOR> {
     let _dpi_guard = PerMonitorDpiGuard::enter();
     struct MapCtx {
+        targets: HashMap<String, DisplayTarget>,
         map: HashMap<String, HMONITOR>,
     }
 
@@ -259,13 +275,14 @@ pub fn find_hmonitors_by_id() -> HashMap<String, HMONITOR> {
         if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _ as *mut _) != 0 {
             let name = wide_buf_to_string(&info.szDevice);
             if !name.is_empty() {
-                ctx.map.insert(name, hmonitor);
+                ctx.map.insert(stable_id(&name, &ctx.targets), hmonitor);
             }
         }
         TRUE
     }
 
     let mut ctx = MapCtx {
+        targets: query_display_targets(),
         map: HashMap::new(),
     };
     unsafe {
@@ -280,7 +297,9 @@ pub fn find_hmonitors_by_id() -> HashMap<String, HMONITOR> {
 }
 
 static DISPLAY_CHANGE_CB: Mutex<Option<Box<dyn Fn() + Send + 'static>>> = Mutex::new(None);
-static LAST_DISPLAY_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
+const SETTLE_TIMER: usize = 1;
+/// Plugging in, waking up or docking sends several WM_DISPLAYCHANGE messages; act after the last one.
+const SETTLE_MS: u32 = 500;
 
 unsafe extern "system" fn watcher_wnd_proc(
     hwnd: HWND,
@@ -290,24 +309,14 @@ unsafe extern "system" fn watcher_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_DISPLAYCHANGE => {
-            let should_fire = if let Ok(mut last) = LAST_DISPLAY_EVENT.lock() {
-                let now = Instant::now();
-                let ok = last
-                    .map(|prev| now.duration_since(prev) > Duration::from_millis(250))
-                    .unwrap_or(true);
-                if ok {
-                    *last = Some(now);
-                }
-                ok
-            } else {
-                false
-            };
-
-            if should_fire {
-                if let Ok(guard) = DISPLAY_CHANGE_CB.lock() {
-                    if let Some(cb) = guard.as_ref() {
-                        cb();
-                    }
+            SetTimer(hwnd, SETTLE_TIMER, SETTLE_MS, None);
+            0
+        }
+        WM_TIMER if wparam == SETTLE_TIMER => {
+            KillTimer(hwnd, SETTLE_TIMER);
+            if let Ok(guard) = DISPLAY_CHANGE_CB.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb();
                 }
             }
             0
@@ -410,5 +419,45 @@ impl DisplayWatcher {
 impl Drop for DisplayWatcher {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn id_is_the_device_path_and_falls_back_to_the_gdi_name() {
+        let target = |device_path: &str| DisplayTarget {
+            friendly_name: "Screen".into(),
+            device_path: device_path.into(),
+        };
+        let targets = HashMap::from([
+            (r"\\.\DISPLAY1".to_string(), target(r"\\?\DISPLAY#GSM5B09#1")),
+            (r"\\.\DISPLAY2".to_string(), target("")),
+        ]);
+        assert_eq!(stable_id(r"\\.\DISPLAY1", &targets), r"\\?\DISPLAY#GSM5B09#1");
+        assert_eq!(stable_id(r"\\.\DISPLAY2", &targets), r"\\.\DISPLAY2");
+        assert_eq!(stable_id(r"\\.\DISPLAY3", &targets), r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn a_burst_of_display_changes_causes_one_refresh_after_the_last() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut watcher = DisplayWatcher::start(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        // Only to our own hidden window, never broadcast
+        let hwnd = watcher.hwnd as HWND;
+        for _ in 0..4 {
+            unsafe { PostMessageW(hwnd, WM_DISPLAYCHANGE, 32, 0) };
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "refreshed before the change settled");
+        thread::sleep(Duration::from_millis(SETTLE_MS as u64 + 300));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        watcher.shutdown();
     }
 }

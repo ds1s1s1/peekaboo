@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,28 +24,42 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows_sys::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_NEW, ABM_REMOVE, APPBARDATA,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_SIZEWE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CS_DBLCLKS, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEWE, MA_NOACTIVATE, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WHEEL_DELTA,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::window_fx::{
     apply_inline_taskbar_styles, bar_x_to_offset, compute_taskbar_bar_position,
-    probe_taskbar_geometry, TaskbarGeometry,
+    probe_taskbar_geometry, taskbar_on_screen, TaskbarGeometry, WIDGET_HWND,
 };
 
+const WIDGET_CLASS: &str = "PeekabooNativeTaskbarBar\0";
 const WM_WIDGET_WAKE: u32 = WM_APP + 31;
+/// Sent by a second copy of the app, which then exits: the user wants to see the controls.
+pub const WM_WIDGET_OPEN_CONTROLS: u32 = WM_APP + 32;
+/// Shell notices about the taskbar and about full-screen apps coming and going.
+const WM_WIDGET_APPBAR: u32 = WM_APP + 33;
+const RESYNC_TIMER: usize = 1;
+/// One check after the taskbar has stopped moving, not one per animation step.
+const RESYNC_MS: u32 = 60;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const BAR_WIDTH_LOGICAL: f64 = 168.0;
 const BAR_HEIGHT_LOGICAL: f64 = 32.0;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetViewState {
     pub visible: bool,
     pub enabled: bool,
@@ -59,6 +74,7 @@ pub enum WidgetEvent {
     SetBlackout(u8),
     AdjustDelta(i16),
     ToggleFlyout,
+    OpenFlyout,
     SaveOffsetX(i32),
     ResetOffsetX,
     RequestQuit,
@@ -98,38 +114,87 @@ struct WidgetThreadState {
     hovered: bool,
     tracking_mouse: bool,
     drag_mode: DragMode,
+    wheel_rest: i32,
+    on_screen: bool,
+    taskbar_hook: HWINEVENTHOOK,
+    taskbar_created_msg: u32,
 }
 
-// Single-instance native taskbar widget HWND used by the zero-wakeup WinEvent foreground hook
-static WIDGET_HWND_FOR_HOOK: std::sync::atomic::AtomicIsize =
-    std::sync::atomic::AtomicIsize::new(0);
-
-unsafe extern "system" fn foreground_event_proc(
+/// Runs when another window comes to the front or the taskbar moves. Both can put the taskbar over
+/// the widget, hide it or move it, so the widget looks at it again a moment later.
+unsafe extern "system" fn taskbar_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
-    hwnd_fg: HWND,
-    _id_object: i32,
+    _hwnd: HWND,
+    id_object: i32,
     _id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
-    let widget_raw = WIDGET_HWND_FOR_HOOK.load(std::sync::atomic::Ordering::Relaxed);
-    if widget_raw == 0 {
+    let widget = WIDGET_HWND.load(Ordering::Relaxed);
+    // 0 is OBJID_WINDOW: the window itself, not something drawn inside it
+    if widget != 0 && id_object == 0 {
+        SetTimer(widget as HWND, RESYNC_TIMER, RESYNC_MS, None);
+    }
+}
+
+unsafe fn appbar_message(message: u32, hwnd: HWND) {
+    let mut data: APPBARDATA = std::mem::zeroed();
+    data.cbSize = size_of::<APPBARDATA>() as u32;
+    data.hWnd = hwnd;
+    data.uCallbackMessage = WM_WIDGET_APPBAR;
+    SHAppBarMessage(message, &mut data);
+}
+
+/// Follows the current Explorer taskbar. Called again when Explorer has restarted.
+unsafe fn watch_taskbar(hwnd: HWND, state: &mut WidgetThreadState) {
+    if !state.taskbar_hook.is_null() {
+        UnhookWinEvent(state.taskbar_hook);
+        state.taskbar_hook = std::ptr::null_mut();
+    }
+    let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    let tray = FindWindowW(class.as_ptr(), std::ptr::null());
+    if tray.is_null() {
         return;
     }
-    let tray_cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
-    let tray_hwnd = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
-    if !tray_hwnd.is_null() && hwnd_fg == tray_hwnd {
-        SetWindowPos(
-            widget_raw as HWND,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+    let mut pid = 0u32;
+    let tid = GetWindowThreadProcessId(tray, &mut pid);
+    state.taskbar_hook = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        std::ptr::null_mut(),
+        Some(taskbar_event_proc),
+        pid,
+        tid,
+        WINEVENT_OUTOFCONTEXT,
+    );
+    // Only listens: without ABM_SETPOS no screen space is reserved
+    appbar_message(ABM_NEW, hwnd);
+}
+
+/// Sends `msg` to the widget window of the copy that is already running.
+pub fn post_to_running_copy(msg: u32) {
+    let class: Vec<u16> = WIDGET_CLASS.encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(hwnd, msg, 0, 0);
+        }
     }
+}
+
+/// Whole wheel notches so far; the rest is kept. Touchpads send many small deltas per swipe.
+fn take_wheel_notches(rest: &mut i32, delta: i16) -> i16 {
+    if (*rest < 0) != (delta < 0) {
+        *rest = 0;
+    }
+    *rest += delta as i32;
+    let notches = *rest / WHEEL_DELTA as i32;
+    *rest %= WHEEL_DELTA as i32;
+    notches as i16
 }
 
 fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
@@ -502,7 +567,11 @@ fn hit_test(state: &WidgetThreadState, lx: i32) -> HitZone {
 }
 
 fn slider_pct_from_x(state: &WidgetThreadState, lx: i32) -> u8 {
-    let (x0, x1) = hover_slider_bounds(state.phys_w, state.geom.dpi_scale as f32);
+    slider_pct(state.phys_w, state.geom.dpi_scale as f32, lx)
+}
+
+fn slider_pct(phys_w: i32, scale: f32, lx: i32) -> u8 {
+    let (x0, x1) = hover_slider_bounds(phys_w, scale);
     let t = clamp_f32((lx as f32 - x0) / (x1 - x0).max(1.0), 0.0, 1.0);
     (t * 100.0).round() as u8
 }
@@ -769,8 +838,9 @@ unsafe fn sync_geometry_and_visibility(hwnd: HWND, state: &mut WidgetThreadState
     );
     state.pos_x = x;
     state.pos_y = y;
+    state.on_screen = taskbar_on_screen(&state.geom);
 
-    if state.view.visible {
+    if state.view.visible && state.on_screen {
         render_widget(hwnd, state);
         SetWindowPos(
             hwnd,
@@ -783,6 +853,24 @@ unsafe fn sync_geometry_and_visibility(hwnd: HWND, state: &mut WidgetThreadState
         );
     } else {
         ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// After something happened to the taskbar: redraw if it changed, otherwise only stay above it.
+unsafe fn resync_with_taskbar(hwnd: HWND, state: &mut WidgetThreadState) {
+    let geom = probe_taskbar_geometry();
+    if geom != state.geom || taskbar_on_screen(&geom) != state.on_screen {
+        sync_geometry_and_visibility(hwnd, state);
+    } else if state.view.visible && state.on_screen {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -802,6 +890,12 @@ unsafe extern "system" fn widget_wnd_proc(
     }
     let state = &mut *(ptr as *mut WidgetThreadState);
 
+    if msg == state.taskbar_created_msg && msg != 0 {
+        watch_taskbar(hwnd, state);
+        SetTimer(hwnd, RESYNC_TIMER, RESYNC_MS, None);
+        return 0;
+    }
+
     match msg {
         WM_WIDGET_WAKE => {
             let mut should_shutdown = false;
@@ -809,8 +903,9 @@ unsafe extern "system" fn widget_wnd_proc(
             while let Ok(cmd) = state.rx.try_recv() {
                 match cmd {
                     WidgetCmd::Sync(v) => {
+                        // Usually the echo of a change made here, which is already drawn
+                        needs_sync |= state.view != v;
                         state.view = v;
-                        needs_sync = true;
                     }
                     WidgetCmd::Reposition => {
                         needs_sync = true;
@@ -823,12 +918,34 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             if should_shutdown {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                appbar_message(ABM_REMOVE, hwnd);
                 DestroyWindow(hwnd);
                 return 0;
             }
             if needs_sync {
                 sync_geometry_and_visibility(hwnd, state);
             }
+            0
+        }
+        WM_WIDGET_OPEN_CONTROLS => {
+            (state.on_event)(WidgetEvent::OpenFlyout);
+            0
+        }
+        WM_WIDGET_APPBAR => {
+            SetTimer(hwnd, RESYNC_TIMER, RESYNC_MS, None);
+            0
+        }
+        WM_TIMER if wparam == RESYNC_TIMER => {
+            // While dragging, the timer simply runs again and catches up afterwards
+            if state.drag_mode == DragMode::None {
+                KillTimer(hwnd, RESYNC_TIMER);
+                resync_with_taskbar(hwnd, state);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            // Also when the lock screen or an elevation prompt takes the mouse mid-drag
+            state.drag_mode = DragMode::None;
             0
         }
         WM_MOUSEMOVE => {
@@ -909,6 +1026,7 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_LBUTTONDOWN => {
             let lx = (lparam & 0xFFFF) as i16 as i32;
             match hit_test(state, lx) {
+                HitZone::Grip if state.geom.is_vertical() => {}
                 HitZone::Grip => {
                     let mut pt = POINT { x: 0, y: 0 };
                     if GetCursorPos(&mut pt) != 0 {
@@ -966,8 +1084,10 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as u16) as i16;
-            let step = if delta > 0 { 5 } else { -5 };
-            (state.on_event)(WidgetEvent::AdjustDelta(step));
+            let notches = take_wheel_notches(&mut state.wheel_rest, delta);
+            if notches != 0 {
+                (state.on_event)(WidgetEvent::AdjustDelta(5 * notches));
+            }
             0
         }
         WM_SETCURSOR => {
@@ -1022,7 +1142,7 @@ impl TaskbarWidget {
             .spawn(move || unsafe {
                 let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let hinstance = GetModuleHandleW(std::ptr::null());
-                let class_name: Vec<u16> = "PeekabooNativeTaskbarBar\0".encode_utf16().collect();
+                let class_name: Vec<u16> = WIDGET_CLASS.encode_utf16().collect();
                 let title: Vec<u16> = "Peekaboo Bar\0".encode_utf16().collect();
 
                 let wc = WNDCLASSEXW {
@@ -1076,6 +1196,13 @@ impl TaskbarWidget {
                     hovered: false,
                     tracking_mouse: false,
                     drag_mode: DragMode::None,
+                    wheel_rest: 0,
+                    on_screen: true,
+                    taskbar_hook: std::ptr::null_mut(),
+                    taskbar_created_msg: {
+                        let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+                        RegisterWindowMessageW(name.as_ptr())
+                    },
                 });
 
                 let mut win_hook: HWINEVENTHOOK = std::ptr::null_mut();
@@ -1086,17 +1213,18 @@ impl TaskbarWidget {
                         GWLP_USERDATA,
                         (&mut *state as *mut WidgetThreadState) as isize,
                     );
-                    WIDGET_HWND_FOR_HOOK.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
+                    WIDGET_HWND.store(hwnd as isize, Ordering::Relaxed);
                     // Zero-polling foreground hook: keeps widget above Shell_TrayWnd with 0% idle CPU
                     win_hook = SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
                         EVENT_SYSTEM_FOREGROUND,
                         std::ptr::null_mut(),
-                        Some(foreground_event_proc),
+                        Some(taskbar_event_proc),
                         0,
                         0,
                         WINEVENT_OUTOFCONTEXT,
                     );
+                    watch_taskbar(hwnd, &mut state);
                     sync_geometry_and_visibility(hwnd, &mut state);
                 }
 
@@ -1111,9 +1239,11 @@ impl TaskbarWidget {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
 
-                WIDGET_HWND_FOR_HOOK.store(0, std::sync::atomic::Ordering::Relaxed);
-                if !win_hook.is_null() {
-                    UnhookWinEvent(win_hook);
+                WIDGET_HWND.store(0, Ordering::Relaxed);
+                for hook in [win_hook, state.taskbar_hook] {
+                    if !hook.is_null() {
+                        UnhookWinEvent(hook);
+                    }
                 }
             })
             .ok();
@@ -1164,5 +1294,63 @@ impl TaskbarWidget {
 impl Drop for TaskbarWidget {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_counts_whole_notches_and_keeps_the_rest() {
+        let mut rest = 0;
+        assert_eq!(take_wheel_notches(&mut rest, 120), 1);
+        assert_eq!(take_wheel_notches(&mut rest, -240), -2);
+        assert_eq!(rest, 0);
+        // A touchpad swipe of 30 small steps is 1.5 notches, not 30
+        let total: i16 = (0..30).map(|_| take_wheel_notches(&mut rest, 6)).sum();
+        assert_eq!((total, rest), (1, 60));
+        // Turning back starts from zero, so the first step is not swallowed
+        assert_eq!(take_wheel_notches(&mut rest, -120), -1);
+        assert_eq!(take_wheel_notches(&mut rest, i16::MIN), -273);
+    }
+
+    #[test]
+    fn drawing_outside_the_bitmap_is_clipped() {
+        let (w, h) = (40, 20);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let white = (255, 255, 255, 1.0);
+        draw_circle(&mut buf, w, h, -5.0, -5.0, 30.0, white);
+        draw_rounded_rect(&mut buf, w, h, -10.0, -10.0, 100.0, 100.0, 8.0, white, Some((0, 0, 0, 1.0, 1.0)));
+        draw_eclipse_icon(&mut buf, w, h, 45.0, 25.0, 12.0, white);
+        draw_power_icon(&mut buf, w, h, 0.0, 0.0, 9.0, white);
+        draw_chevron_up(&mut buf, w, h, 39.0, 19.0, 9.0, white);
+        assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn blended_pixels_stay_premultiplied() {
+        // UpdateLayeredWindow draws bright fringes when a colour is above its alpha
+        let (w, h) = (24, 24);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        draw_rounded_rect(&mut buf, w, h, 1.0, 1.0, 23.0, 23.0, 6.0, (18, 22, 30, 0.58), None);
+        draw_circle(&mut buf, w, h, 12.0, 12.0, 6.0, (240, 180, 76, 0.7));
+        for px in buf.chunks(4) {
+            assert!(px[..3].iter().all(|&c| c <= px[3]), "{px:?}");
+        }
+    }
+
+    #[test]
+    fn slider_covers_0_to_100_at_every_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let w = (BAR_WIDTH_LOGICAL * scale).round() as i32;
+            let (x0, x1) = hover_slider_bounds(w, scale as f32);
+            assert!(x0 >= 42.0 * scale as f32 - 1.0 && x1 <= w as f32 - 24.0 * scale as f32);
+            assert_eq!(slider_pct(w, scale as f32, 0), 0);
+            assert_eq!(slider_pct(w, scale as f32, x0 as i32), 0);
+            assert_eq!(slider_pct(w, scale as f32, ((x0 + x1) / 2.0) as i32), 50);
+            assert_eq!(slider_pct(w, scale as f32, x1.ceil() as i32), 100);
+            assert_eq!(slider_pct(w, scale as f32, w), 100);
+        }
     }
 }

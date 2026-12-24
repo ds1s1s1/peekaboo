@@ -8,8 +8,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect,
-    MonitorFromWindow, BLACK_BRUSH, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT,
+    MonitorFromWindow, BLACK_BRUSH, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONULL, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -17,15 +16,17 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA,
+    MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::state::{pct_to_alpha, MonitorBounds};
+use crate::window_fx::raise_own_windows;
 
 const WM_DIMMER_WAKE: u32 = WM_APP + 11;
 
@@ -60,9 +61,20 @@ unsafe fn position_overlay_physical(hwnd: HWND, b: MonitorBounds, show: bool) {
     InvalidateRect(hwnd, std::ptr::null(), 1);
 }
 
+/// True when the overlay is already shown over exactly this display.
+unsafe fn overlay_in_place(hwnd: HWND, b: MonitorBounds) -> bool {
+    let mut rc: RECT = std::mem::zeroed();
+    IsWindowVisible(hwnd) != 0
+        && GetWindowRect(hwnd, &mut rc) != 0
+        && (rc.left, rc.top) == (b.x, b.y)
+        && (rc.right - rc.left, rc.bottom - rc.top) == (b.width, b.height)
+}
+
 unsafe fn resync_overlay_to_monitor(hwnd: HWND) {
-    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
     if hmon.is_null() {
+        // Its display is gone. Never slide the blackout onto another one.
+        ShowWindow(hwnd, SW_HIDE);
         return;
     }
     let mut mi: MONITORINFO = std::mem::zeroed();
@@ -186,9 +198,22 @@ unsafe fn apply_command(state: &mut WorkerState, cmd: DimmerCmd) -> bool {
             for (id, bounds) in targets {
                 if let Some(hwnd) = ensure_overlay(state, &id, bounds) {
                     SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-                    position_overlay_physical(hwnd, bounds, true);
+                    if overlay_in_place(hwnd, bounds) {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        );
+                    } else {
+                        position_overlay_physical(hwnd, bounds, true);
+                    }
                 }
             }
+            raise_own_windows();
             true
         }
         DimmerCmd::Shutdown => {
@@ -400,109 +425,112 @@ impl Drop for DimmerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brightness::BrightnessSnapshotStore;
-    use crate::monitors::{enumerate_monitors, PerMonitorDpiGuard};
-    use windows_sys::Win32::Foundation::BOOL;
+    use crate::state::wait_until;
+    use crate::window_fx::WIDGET_HWND;
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        FindWindowExW, GetLayeredWindowAttributes, GetWindow, GetWindowThreadProcessId, PeekMessageW,
+        GW_HWNDPREV, PM_REMOVE, WS_VISIBLE,
     };
 
-    #[test]
-    fn mixed_dpi_4k_bounds_preserve_full_physical_resolution() {
-        // Mixed-DPI setup: 4K primary @ 150% DPI + 1080p secondary @ 100% DPI
-        let primary_4k = MonitorBounds {
-            x: 0,
-            y: 0,
-            width: 3840,
-            height: 2160,
-        };
-        let secondary_1080p = MonitorBounds {
-            x: 3840,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        };
-        assert_eq!(primary_4k.width, 3840);
-        assert_eq!(primary_4k.height, 2160);
-        assert_eq!(secondary_1080p.x, primary_4k.x + primary_4k.width);
+    // 4x4 pixels in the corner at 1% black: enough to check real windows without covering anything
+    const SPOT: MonitorBounds = MonitorBounds { x: 0, y: 0, width: 4, height: 4 };
+
+    /// (window, rect, alpha, visible) of every overlay in this process.
+    fn overlays() -> Vec<(HWND, MonitorBounds, u8, bool)> {
+        let class: Vec<u16> = "PeekabooBlackoutOverlay\0".encode_utf16().collect();
+        let mut found = Vec::new();
+        let mut hwnd: HWND = std::ptr::null_mut();
+        unsafe {
+            loop {
+                hwnd = FindWindowExW(std::ptr::null_mut(), hwnd, class.as_ptr(), std::ptr::null());
+                if hwnd.is_null() {
+                    return found;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != std::process::id() {
+                    continue;
+                }
+                let mut rc: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut rc);
+                let mut alpha = 0u8;
+                GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, std::ptr::null_mut());
+                let rect = MonitorBounds {
+                    x: rc.left,
+                    y: rc.top,
+                    width: rc.right - rc.left,
+                    height: rc.bottom - rc.top,
+                };
+                found.push((hwnd, rect, alpha, IsWindowVisible(hwnd) != 0));
+            }
+        }
     }
 
+    fn is_above(upper: HWND, lower: HWND) -> bool {
+        let mut above = lower;
+        while !above.is_null() {
+            above = unsafe { GetWindow(above, GW_HWNDPREV) };
+            if above == upper {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// One test, because the windows it looks at belong to the whole process.
     #[test]
-    fn live_overlay_matches_monitor_physical_rect_pixel_for_pixel() {
-        let _dpi_guard = PerMonitorDpiGuard::enter();
-        let store = Arc::new(Mutex::new(BrightnessSnapshotStore::new()));
-        let monitors = enumerate_monitors(&store);
-        assert!(!monitors.is_empty());
-
-        let targets: Vec<(String, MonitorBounds)> = monitors
-            .iter()
-            .map(|m| (m.info.id.clone(), m.info.bounds))
-            .collect();
-
+    fn overlays_follow_commands_and_stay_under_our_own_windows() {
+        // Real pixels, like the app: a DPI-unaware thread would measure scaled ones
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let dimmer = DimmerEngine::new();
-        // Activate at 1% (virtually invisible) briefly to verify exact Win32 physical GetWindowRect
-        dimmer.update(targets.clone(), true, 1);
-        thread::sleep(Duration::from_millis(120));
+        dimmer.update(vec![("a".into(), SPOT)], false, 1);
+        thread::sleep(Duration::from_millis(150));
+        assert!(overlays().is_empty(), "nothing is created while switched off");
 
-        struct CollectCtx {
-            pid: u32,
-            rects: Vec<MonitorBounds>,
-        }
-
-        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = &mut *(lparam as *mut CollectCtx);
-            let mut wpid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut wpid);
-            if wpid != ctx.pid || IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut cls = [0u16; 64];
-            let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-            if len > 0 {
-                let name = String::from_utf16_lossy(&cls[..len as usize]);
-                if name == "PeekabooBlackoutOverlay" {
-                    let mut r: RECT = std::mem::zeroed();
-                    if GetWindowRect(hwnd, &mut r) != 0 {
-                        ctx.rects.push(MonitorBounds {
-                            x: r.left,
-                            y: r.top,
-                            width: r.right - r.left,
-                            height: r.bottom - r.top,
-                        });
-                    }
-                }
-            }
-            1
-        }
-
-        let mut ctx = CollectCtx {
-            pid: std::process::id(),
-            rects: Vec::new(),
+        // Stands in for the taskbar widget: topmost, and run by another thread than the overlays
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let own = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                4,
+                4,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
         };
-        unsafe {
-            EnumWindows(Some(enum_cb), &mut ctx as *mut CollectCtx as LPARAM);
+        WIDGET_HWND.store(own as isize, Ordering::SeqCst);
+        for pct in 0..=1 {
+            dimmer.update(vec![("a".into(), SPOT)], true, pct);
         }
+        wait_until("the overlay, under our own window", || {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            matches!(overlays()[..], [(hwnd, SPOT, 3, true)] if is_above(own, hwnd))
+        });
 
+        // Moves with its display, is hidden when off and destroyed when deselected
+        let moved = MonitorBounds { x: 8, ..SPOT };
+        dimmer.update(vec![("a".into(), moved)], true, 1);
+        wait_until("the move", || matches!(overlays()[..], [(_, rect, ..)] if rect == moved));
+        dimmer.update(vec![("a".into(), moved)], false, 1);
+        wait_until("hiding", || matches!(overlays()[..], [(.., false)]));
+        dimmer.update(vec![], true, 1);
+        wait_until("removal", || overlays().is_empty());
+
+        dimmer.update(vec![("a".into(), SPOT), ("b".into(), moved)], true, 1);
+        wait_until("two displays", || overlays().len() == 2);
+        WIDGET_HWND.store(0, Ordering::SeqCst);
         dimmer.shutdown();
-
-        for m in &monitors {
-            println!(
-                "PHYSICAL_CHECK monitor='{}' dpi={:.2} rcMonitor=({},{} {}x{}) matched_overlay={}",
-                m.info.friendly_name,
-                m.info.dpi_scale,
-                m.info.bounds.x,
-                m.info.bounds.y,
-                m.info.bounds.width,
-                m.info.bounds.height,
-                ctx.rects.contains(&m.info.bounds)
-            );
-            assert!(
-                ctx.rects.contains(&m.info.bounds),
-                "Overlay rect {:?} did not match monitor '{}' physical rect {:?}",
-                ctx.rects,
-                m.info.friendly_name,
-                m.info.bounds
-            );
-        }
+        assert!(overlays().is_empty(), "blackout left behind after exit");
     }
 }

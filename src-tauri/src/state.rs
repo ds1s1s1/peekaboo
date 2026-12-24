@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,23 +130,43 @@ pub fn default_target_monitors(monitors: &[MonitorInfo]) -> Vec<String> {
         .collect()
 }
 
+/// Darkest blackout used when it would cover every connected display (a single screen, or the only
+/// other one was unplugged), so the way back is always visible.
+pub const MAX_BLACKOUT_WITHOUT_CLEAR_DISPLAY: u8 = 75;
+
+pub fn safe_blackout_pct(pct: u8, monitors: &[MonitorInfo], targets: &[String]) -> u8 {
+    if monitors.iter().any(|m| !targets.contains(&m.id)) {
+        pct
+    } else {
+        pct.min(MAX_BLACKOUT_WITHOUT_CLEAR_DISPLAY)
+    }
+}
+
 /// Reconciles persisted target monitor IDs against currently connected displays.
 /// Once initialized, preserves an intentionally empty selection across display hot-plugs.
+/// A selected display that is unplugged or asleep keeps its place, so it is dimmed again on return.
 pub fn reconcile_target_monitors(
     settings: &mut AppSettings,
     monitors: &[MonitorInfo],
 ) {
     if !settings.targets_initialized {
         settings.target_monitors = default_target_monitors(monitors);
-        settings.targets_initialized = true;
+        // With one display there was nothing to choose yet: decide when a second one appears
+        settings.targets_initialized = !settings.target_monitors.is_empty();
         return;
     }
 
-    let valid_ids: std::collections::HashSet<&str> =
-        monitors.iter().map(|m| m.id.as_str()).collect();
-    settings
-        .target_monitors
-        .retain(|id| valid_ids.contains(id.as_str()));
+    // 1.0.0 stored `\\.\DISPLAY2`, a number Windows hands out again whenever cables or order change
+    let mut seen = std::collections::HashSet::new();
+    settings.target_monitors = std::mem::take(&mut settings.target_monitors)
+        .into_iter()
+        .map(|id| match monitors.iter().find(|m| m.device_name == id) {
+            Some(m) => m.id.clone(),
+            // Already a lasting id, or a display that is not connected right now
+            None => id,
+        })
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
 }
 
 /// Computes the representative baseline brightness (0..=100) for targeted DDC-capable monitors.
@@ -193,14 +213,29 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     s
 }
 
+/// Language picked in the installer, which leaves it next to the executable. Used on the first run.
+pub fn installer_language(exe_dir: &Path) -> Option<Language> {
+    let raw = fs::read_to_string(exe_dir.join("installer_prefs.json")).ok()?;
+    let prefs: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    serde_json::from_value(prefs.get("language")?.clone()).ok()
+}
+
 pub fn save_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
+    write_json_atomic(path, settings)
+}
+
+pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(settings)
+    let json = serde_json::to_string_pretty(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(json.as_bytes())?;
+    // Without this a power cut can leave an empty file under the final name
+    file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -291,13 +326,36 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn wait_until(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if check() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// A new empty folder under the temp directory for one test.
+#[cfg(test)]
+pub(crate) fn test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("peekaboo_test_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    const PATH1: &str = r"\\?\DISPLAY#GSM5B09#5&1&0&UID4352#{x}";
+    const PATH2: &str = r"\\?\DISPLAY#VSC4D3E#5&1&0&UID4353#{x}";
 
     fn sample_monitors() -> Vec<MonitorInfo> {
         vec![
             MonitorInfo {
-                id: "\\\\.\\DISPLAY1".into(),
+                id: PATH1.into(),
                 device_name: "\\\\.\\DISPLAY1".into(),
                 friendly_name: "LG ULTRAGEAR".into(),
                 width: 2560,
@@ -315,7 +373,7 @@ mod tests {
                 baseline_brightness: Some(80),
             },
             MonitorInfo {
-                id: "\\\\.\\DISPLAY2".into(),
+                id: PATH2.into(),
                 device_name: "\\\\.\\DISPLAY2".into(),
                 friendly_name: "VX2458 series".into(),
                 width: 1920,
@@ -389,7 +447,7 @@ mod tests {
     fn monitor_filtering_selects_secondary_only_by_default() {
         let monitors = sample_monitors();
         let targets = default_target_monitors(&monitors);
-        assert_eq!(targets, vec!["\\\\.\\DISPLAY2".to_string()]);
+        assert_eq!(targets, vec![PATH2.to_string()]);
 
         let single = vec![monitors[0].clone()];
         assert!(default_target_monitors(&single).is_empty());
@@ -403,7 +461,7 @@ mod tests {
         // First run auto-selects secondary monitor
         reconcile_target_monitors(&mut settings, &monitors);
         assert!(settings.targets_initialized);
-        assert_eq!(settings.target_monitors, vec!["\\\\.\\DISPLAY2".to_string()]);
+        assert_eq!(settings.target_monitors, vec![PATH2.to_string()]);
 
         // User intentionally clears all target monitors
         settings.target_monitors.clear();
@@ -414,8 +472,123 @@ mod tests {
     }
 
     #[test]
+    fn unplugged_display_keeps_its_selection() {
+        let monitors = sample_monitors();
+        let mut settings = AppSettings::default();
+        reconcile_target_monitors(&mut settings, &monitors);
+        reconcile_target_monitors(&mut settings, &monitors[..1]);
+        reconcile_target_monitors(&mut settings, &monitors);
+        assert_eq!(settings.target_monitors, vec![PATH2.to_string()]);
+    }
+
+    #[test]
+    fn selection_follows_the_display_when_windows_renumbers_it() {
+        let mut monitors = sample_monitors();
+        let mut settings = AppSettings::default();
+        reconcile_target_monitors(&mut settings, &monitors);
+        monitors[0].device_name = r"\\.\DISPLAY2".into();
+        monitors[1].device_name = r"\\.\DISPLAY1".into();
+        reconcile_target_monitors(&mut settings, &monitors);
+        assert_eq!(settings.target_monitors, vec![PATH2.to_string()]);
+    }
+
+    #[test]
+    fn display_names_saved_by_1_0_0_are_converted() {
+        let mut settings = AppSettings {
+            targets_initialized: true,
+            target_monitors: [r"\\.\DISPLAY2", r"\\.\DISPLAY9", r"\\.\DISPLAY2"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        // Updated while undocked: nothing to convert to yet, so the choice waits
+        reconcile_target_monitors(&mut settings, &sample_monitors()[..1]);
+        assert_eq!(settings.target_monitors, [r"\\.\DISPLAY2", r"\\.\DISPLAY9"]);
+        reconcile_target_monitors(&mut settings, &sample_monitors());
+        assert_eq!(settings.target_monitors, [PATH2, r"\\.\DISPLAY9"]);
+    }
+
+    #[test]
+    fn a_second_display_is_selected_when_it_first_appears() {
+        let monitors = sample_monitors();
+        let mut settings = AppSettings::default();
+        reconcile_target_monitors(&mut settings, &monitors[..1]);
+        assert!(settings.target_monitors.is_empty());
+        reconcile_target_monitors(&mut settings, &monitors);
+        assert_eq!(settings.target_monitors, vec![PATH2.to_string()]);
+    }
+
+    #[test]
+    fn blackout_never_hides_every_display() {
+        let monitors = sample_monitors();
+        let (first, second) = (PATH1.to_string(), PATH2.to_string());
+        assert_eq!(safe_blackout_pct(100, &monitors, std::slice::from_ref(&second)), 100);
+        assert_eq!(safe_blackout_pct(100, &monitors, &[first.clone(), second.clone()]), 75);
+        assert_eq!(safe_blackout_pct(40, &monitors, &[first.clone(), second.clone()]), 40);
+        // One-screen PC that selected its own screen
+        assert_eq!(safe_blackout_pct(100, &monitors[..1], &[first]), 75);
+        // The clear display was unplugged and only the blacked-out one is left
+        assert_eq!(safe_blackout_pct(100, &monitors[1..], &[second]), 75);
+    }
+
+    #[test]
+    fn baseline_averages_selected_displays_with_ddc_only() {
+        let mut monitors = sample_monitors();
+        monitors[0].baseline_brightness = Some(40);
+        let all = [PATH1.to_string(), PATH2.to_string()];
+        assert_eq!(effective_baseline_pct(&monitors, &all), 60);
+        monitors[1].supports_ddc = false;
+        assert_eq!(effective_baseline_pct(&monitors, &all), 40);
+        assert_eq!(effective_baseline_pct(&monitors, &all[1..]), 100);
+        assert_eq!(effective_baseline_pct(&monitors, &[]), 100);
+    }
+
+    #[test]
+    fn unreadable_settings_fall_back_to_defaults_switched_off() {
+        let dir = test_dir("bad_settings");
+        let path = dir.join("settings.json");
+        assert_eq!(load_settings_from(&path), AppSettings::default());
+        for bad in ["", "null", "{\"enabled\":", "\0\0\0\0", r#"{"blackout_pct":900}"#] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(load_settings_from(&path), AppSettings::default(), "input: {bad:?}");
+        }
+        assert!(!AppSettings::default().enabled);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_and_out_of_range_settings_are_repaired() {
+        let dir = test_dir("partial_settings");
+        let path = dir.join("settings.json");
+        let hotkey = "x".repeat(65);
+        fs::write(
+            &path,
+            format!(r#"{{"blackout_pct":200,"hotkey":"{hotkey}","language":"en","from_the_future":1}}"#),
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.blackout_pct, 100);
+        assert_eq!(s.hotkey, "Control+Alt+KeyD");
+        assert_eq!(s.language, Language::En);
+        assert!(s.linked && s.show_taskbar_bar);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_run_uses_the_language_picked_in_the_installer() {
+        let dir = test_dir("installer_language");
+        assert_eq!(installer_language(&dir), None);
+        let prefs = dir.join("installer_prefs.json");
+        fs::write(&prefs, r#"{"language":"en","desktopShortcut":true}"#).unwrap();
+        assert_eq!(installer_language(&dir), Some(Language::En));
+        fs::write(&prefs, r#"{"language":"fr"}"#).unwrap();
+        assert_eq!(installer_language(&dir), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn settings_json_roundtrip_preserves_values() {
-        let tmp_dir = std::env::temp_dir().join(format!("peekaboo_test_{}", std::process::id()));
+        let tmp_dir = test_dir("roundtrip إعدادات");
         let path = tmp_dir.join("settings.json");
 
         let original = AppSettings {
