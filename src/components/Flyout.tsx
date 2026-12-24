@@ -31,7 +31,8 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
   const t = COPY[settings.language];
 
   const [recordingHotkey, setRecordingHotkey] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<"hotkeyFailed" | "startupFailed" | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const selectedSet = useMemo(
     () => new Set(settings.target_monitors),
@@ -40,6 +41,8 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
   const selectedMonitors = monitors.filter((m) => selectedSet.has(m.id));
   const anySelectedSupportsDdc = selectedMonitors.some((m) => m.supports_ddc);
   const hasSelectedMonitors = selectedMonitors.length > 0;
+  const allSelected = hasSelectedMonitors && selectedMonitors.length === monitors.length;
+  const error = localError ?? (hotkey_error ? "hotkeyFailed" : null);
 
   // Escape hides flyout (or cancels hotkey recording first)
   useEffect(() => {
@@ -58,8 +61,8 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
           const next = await invoke<UiSnapshot>("set_hotkey", { hotkey: combo });
           onUpdate(next);
           setLocalError(null);
-        } catch (err) {
-          setLocalError(String(err));
+        } catch {
+          setLocalError("hotkeyFailed");
         } finally {
           setRecordingHotkey(false);
         }
@@ -150,14 +153,18 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
       });
       onUpdate(next);
       setLocalError(null);
-    } catch (err) {
-      setLocalError(String(err));
+    } catch {
+      setLocalError("startupFailed");
     }
   }, [launch_on_startup, onUpdate]);
 
   const refreshMonitors = useCallback(async () => {
-    const next = await invoke<UiSnapshot>("refresh_monitors_cmd");
-    onUpdate(next);
+    setRefreshing(true);
+    try {
+      onUpdate(await invoke<UiSnapshot>("refresh_monitors_cmd"));
+    } finally {
+      setRefreshing(false);
+    }
   }, [onUpdate]);
 
   const quitApp = useCallback(async () => {
@@ -168,9 +175,12 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
     !anySelectedSupportsDdc || !settings.hardware_brightness_enabled;
 
   return (
-    <main className="glass-flyout h-screen w-screen flex flex-col justify-between p-3.5 rounded-2xl border border-white/[0.13] text-[#F4F6FA]">
+    <main
+      onContextMenu={(e) => e.preventDefault()}
+      className="glass-flyout h-screen w-screen flex flex-col justify-between overflow-y-auto p-3.5 rounded-2xl border border-white/[0.13] text-[#F4F6FA]"
+    >
       {/* Header */}
-      <header className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
+      <header className="shrink-0 flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
         <div className="flex items-center gap-2 min-w-0">
           <span
             className={`shrink-0 ${
@@ -241,7 +251,7 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
       </header>
 
       {/* Dual Control Deck + Center مع بعض Link Button */}
-      <section className="flex flex-col gap-0 my-2.5">
+      <section className="shrink-0 flex flex-col gap-0 my-2.5">
         {/* Control 1 — Screen Blackout */}
         <div className="rounded-xl bg-white/[0.045] border border-white/[0.08] p-3">
           <div className="flex items-center justify-between gap-2 mb-2">
@@ -384,7 +394,7 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
       </section>
 
       {/* Monitor Selector Chips */}
-      <section className="flex flex-col gap-1.5 flex-1 min-h-0">
+      <section className="grow shrink-0 flex flex-col gap-1.5">
         <div className="flex items-center justify-between">
           <h2 className="text-[11.5px] font-medium text-[#A1ABB8]">
             {t.monitorsHeading}
@@ -392,9 +402,10 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
           <button
             type="button"
             onClick={refreshMonitors}
+            disabled={refreshing}
             aria-label={t.refreshMonitors}
             title={t.refreshMonitors}
-            className="w-6 h-6 rounded-md flex items-center justify-center text-[#A1ABB8] hover:text-white hover:bg-white/[0.08] pressable"
+            className="w-6 h-6 rounded-md flex items-center justify-center text-[#A1ABB8] hover:text-white hover:bg-white/[0.08] disabled:opacity-40 pressable"
           >
             <RefreshIcon className="w-3.5 h-3.5" />
           </button>
@@ -421,7 +432,7 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
                       active ? "text-[#F0B44C]" : "text-white/45"
                     }`}
                   />
-                  <span className="text-[12px] font-medium truncate">
+                  <span dir="auto" className="text-[12px] font-medium truncate">
                     {mon.friendly_name}
                   </span>
                   {mon.is_primary ? (
@@ -432,7 +443,7 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="tabular-nums text-[10.5px] text-[#A1ABB8]">
+                  <span dir="ltr" className="tabular-nums text-[10.5px] text-[#A1ABB8]">
                     {mon.width}×{mon.height}
                   </span>
                   {mon.supports_ddc ? (
@@ -451,14 +462,20 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
 
         {!hasSelectedMonitors ? (
           <p className="text-[11px] text-[#D7B57E]">{t.noMonitorSelected}</p>
+        ) : allSelected ? (
+          <p className="text-[11px] text-[#A1ABB8] leading-snug">{t.allMonitorsSelected}</p>
         ) : null}
       </section>
 
       {/* Footer Controls */}
-      <footer className="pt-2.5 mt-2 border-t border-white/[0.08] flex flex-col gap-2">
-        {localError || hotkey_error ? (
-          <p role="alert" className="text-[11px] text-rose-300 truncate">
-            {localError ?? hotkey_error}
+      <footer className="shrink-0 pt-2.5 mt-2 border-t border-white/[0.08] flex flex-col gap-2">
+        {error ? (
+          <p
+            role="alert"
+            title={hotkey_error ?? undefined}
+            className="text-[11px] text-rose-300 leading-snug"
+          >
+            {t[error]}
           </p>
         ) : null}
 
@@ -471,7 +488,7 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
               setRecordingHotkey((v) => !v);
             }}
             aria-label={t.hotkeyLabel}
-            className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border tabular-nums pressable ${
+            className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border tabular-nums whitespace-nowrap pressable ${
               recordingHotkey
                 ? "bg-[#F0B44C]/22 border-[#F0B44C] text-[#F8D07A]"
                 : "bg-white/[0.05] border-white/[0.09] text-white/85 hover:bg-white/[0.10]"
@@ -489,7 +506,7 @@ export function Flyout({ snapshot, onUpdate }: FlyoutProps) {
             type="button"
             onClick={toggleStartup}
             aria-pressed={launch_on_startup}
-            className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border pressable ${
+            className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border whitespace-nowrap pressable ${
               launch_on_startup
                 ? "bg-white/[0.12] border-white/[0.22] text-[#F4F6FA]"
                 : "bg-white/[0.04] border-white/[0.08] text-[#A1ABB8] hover:text-white"

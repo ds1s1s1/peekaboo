@@ -17,11 +17,14 @@ export interface Copy {
   primaryTag: string;
   ddcTag: string;
   noMonitorSelected: string;
+  allMonitorsSelected: string;
   hotkeyLabel: string;
   hotkeyRecording: string;
+  hotkeyFailed: string;
   glassBarLabel: string;
   glassBarToggleTip: string;
   startupLabel: string;
+  startupFailed: string;
   quitLabel: string;
   quitTitle: string;
   expandFlyout: string;
@@ -48,11 +51,14 @@ export const COPY: Record<Language, Copy> = {
     primaryTag: "الرئيسية",
     ddcTag: "DDC",
     noMonitorSelected: "اختر شاشة واحدة على الأقل لتطبيق التعتيم",
+    allMonitorsSelected: "كل الشاشات محددة، لذا يتوقف التعتيم عند 75% كي تبقى مقروءة",
     hotkeyLabel: "اختصار عام",
     hotkeyRecording: "اضغط الاختصار…",
+    hotkeyFailed: "الاختصار مستخدم في برنامج آخر، اختر غيره",
     glassBarLabel: "الشريط الزجاجي",
     glassBarToggleTip: "إظهار أو إخفاء الشريط الزجاجي العائم",
-    startupLabel: "مع ويندوز",
+    startupLabel: "البدء مع ويندوز",
+    startupFailed: "تعذّر تغيير البدء مع ويندوز، حاول مرة أخرى",
     quitLabel: "خروج",
     quitTitle: "إنهاء بيكابو واستعادة سطوع الشاشات الأصلي",
     expandFlyout: "فتح لوحة التحكم",
@@ -77,11 +83,14 @@ export const COPY: Record<Language, Copy> = {
     primaryTag: "Primary",
     ddcTag: "DDC",
     noMonitorSelected: "Select at least one display to dim",
+    allMonitorsSelected: "All displays selected, so blackout stops at 75% to stay readable",
     hotkeyLabel: "Global hotkey",
     hotkeyRecording: "Press shortcut…",
+    hotkeyFailed: "Another app uses this shortcut. Choose a different one.",
     glassBarLabel: "Glass Bar",
     glassBarToggleTip: "Show or hide the Clear Glass Taskbar Bar",
     startupLabel: "Start with Windows",
+    startupFailed: "Could not change the startup setting. Try again.",
     quitLabel: "Quit",
     quitTitle: "Quit Peekaboo and restore original monitor brightness",
     expandFlyout: "Open controls",
@@ -100,6 +109,9 @@ export function formatHotkeyDisplay(combo: string): string {
       if (p === "Meta") return "Win";
       if (p.startsWith("Key")) return p.slice(3);
       if (p.startsWith("Digit")) return p.slice(5);
+      if (p === "Backquote") return "`";
+      if (p === "Minus") return "-";
+      if (p === "Equal") return "=";
       return p;
     })
     .join(" + ");
@@ -126,12 +138,14 @@ export function buildPhysicalHotkey(e: KeyboardEvent): string | null {
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
   if (e.metaKey) mods.push("Meta");
-  if (mods.length === 0) return null;
+  const functionKey = /^F([1-9]|1[0-2])$/.test(e.code);
+  // Shift + letter alone would take capital letters away from every other app
+  if (mods.length === 0 || (mods.join() === "Shift" && !functionKey)) return null;
 
   const validKey =
     /^Key[A-Z]$/.test(e.code) ||
     /^Digit[0-9]$/.test(e.code) ||
-    /^F([1-9]|1[0-2])$/.test(e.code) ||
+    functionKey ||
     e.code === "Space" ||
     e.code === "Backquote" ||
     e.code === "Minus" ||
