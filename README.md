@@ -32,7 +32,7 @@ An ultra-lightweight, **Rust-first** Windows 10/11 desktop utility built with **
 </div>
 
 > [!NOTE]
-> **Peekaboo** runs **100% offline** with zero telemetry and restores every monitor's original hardware backlight brightness automatically on toggle-off, quit, `Ctrl+C`, or unexpected crash. Because it is a free open-source utility distributed without a commercial Authenticode certificate, Windows SmartScreen may show a one-time prompt on first run — verify `Peekaboo-Setup.exe` against `SHA256SUMS.txt` or build from source in minutes.
+> **Peekaboo** runs **100% offline** with zero telemetry and restores every monitor's original hardware backlight brightness automatically on toggle-off, quit, or `Ctrl+C`. After a crash or power cut it does so at the next start. Because it is a free open-source utility distributed without a commercial Authenticode certificate, Windows SmartScreen may show a one-time prompt on first run — verify `Peekaboo-Setup.exe` against `SHA256SUMS.txt` or build from source in minutes.
 
 ---
 
@@ -40,7 +40,7 @@ An ultra-lightweight, **Rust-first** Windows 10/11 desktop utility built with **
 
 | Feature | What It Does | الميزة |
 | :--- | :--- | :--- |
-| **Dual Software Blackout (`0–100%`)** | Spawns native Win32 click-through `#000000` overlays (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE`) covering secondary displays including their taskbar, hidden at `0%` for zero DWM overhead. | **تعتيم الشاشة (`0–100%`)** — طبقة سوداء لا تعيق النقر ولا تسرق التركيز وتغطي الشاشة الثانوية بالكامل. |
+| **Dual Software Blackout (`0–100%`)** | Spawns native Win32 click-through `#000000` overlays (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE`) covering secondary displays including their taskbar, hidden at `0%` for zero DWM overhead. If every display is selected, blackout stops at `75%` so you can always see the controls. | **تعتيم الشاشة (`0–100%`)** — طبقة سوداء لا تعيق النقر ولا تسرق التركيز وتغطي الشاشة الثانوية بالكامل. |
 | **Real DDC/CI Hardware Brightness** | Calls Windows `dxva2.dll` on a dedicated `45ms`-debounced Rust worker thread to dim the **actual physical backlight** of IPS/VA monitors, eliminating backlight glow in dark rooms. | **سطوع الشاشة الحقيقي (DDC/CI)** — يتحكم بإضاءة الشاشة الفعلية لإزالة توهج الخلفية في الغرف المظلمة. |
 | **`"مع بعض"` / Link Together Toggle** | Synchronizes Screen Blackout (`0% → 100%`) and Hardware Backlight (`baseline → 0%`) proportionally in tandem — or unlink to control both sliders independently. | **زر «مع بعض»** — يزامن التعتيم والسطوع الحقيقي تلقائياً، أو يفصل بينهما للتحكم المستقل. |
 | **Inline Clear-Glass Taskbar Widget** | Frameless transparent readout sitting cleanly **inside** the Windows Taskbar beside the System Tray chevron (`^`), revealing a feather-light Clear Glass slider on hover and supporting instant **±5% mouse-wheel** dimming. | **ودجت شريط المهام المدمج** — مؤشر شفاف داخل شريط المهام مع تمرير العجلة للتعتيم الفوري ±5%. |
@@ -67,7 +67,7 @@ Confirm the printed SHA-256 hash matches `SHA256SUMS.txt` byte-for-byte.
 Run **`Peekaboo-Setup.exe`** (Windows 10 / 11 x64):
 - Installs cleanly per-user into `%LOCALAPPDATA%\Peekaboo` (**no UAC elevation required**).
 - Future updates auto-detect existing installations for **1-click Express Upgrade**, keeping your preferences in `%APPDATA%\Peekaboo\settings.json` intact.
-- Includes clean uninstallation via **Windows Settings → Installed Apps** or `Uninstall-Peekaboo.cmd`.
+- Uninstall via **Windows Settings → Installed Apps** or `Uninstall-Peekaboo.cmd`. It removes only Peekaboo's own files and keeps your settings in `%APPDATA%\Peekaboo`; delete that folder too if you do not want them.
 
 <p align="right"><a href="#readme-top">&#9650; back to top</a></p>
 
@@ -82,7 +82,7 @@ Peekaboo is engineered for defense-in-depth desktop hygiene and audited statical
 | **ASLR & 64-bit High-Entropy VA** | `enabled` | `DYNAMICBASE` + `HIGHENTROPYVA` verified on `peekaboo.exe` & `Peekaboo-Setup.exe` |
 | **DEP / NX Memory Protection** | `enabled` | `NXCOMPAT` enabled across release binaries |
 | **Control Flow Guard (CFG)** | `enabled` | Compiled with `-C control-flow-guard` (`IMAGE_GUARD_CF_INSTRUMENTED`) |
-| **Zero Local Path & PDB Leaks** | `clean` | `--remap-path-prefix` + `/PDBALTPATH` strip all `C:\Users\` and project paths |
+| **Zero Local Path & PDB Leaks** | `clean` | `npm run release` builds with `--remap-path-prefix` + `/PDBALTPATH`, which strip all `C:\Users\` and project paths |
 | **Strict Tauri v2 CSP & Capabilities** | `enforced` | `default-src 'self'`, zero shell/filesystem wildcards, validated IPC boundaries |
 | **ZIP-Slip & AppData Isolation (SFX)** | `enforced` | `enclosed_name()` extraction guard + strict `%APPDATA%\Peekaboo` overlap rejection |
 | **100% Offline & Zero Telemetry** | `guaranteed` | Zero network requests, zero analytics, zero bundled credentials |
@@ -99,29 +99,28 @@ peekaboo/
 │                        # display enumeration & hot-plug (monitors.rs), RTL/LTR taskbar docking (window_fx.rs)
 ├── src/                 # Minimal React 19 + TypeScript + Tailwind v4 bilingual Flyout & inline Taskbar widget
 ├── installer/           # Custom opaque dark-mode Tauri v2 SFX installer (Peekaboo-Setup.exe, PKBOSFX1)
-└── scripts/             # Deterministic geometric PNG/ICO icon generator
+├── tests/               # UI tests (texts, hotkeys, flyout); Rust tests live next to the code
+└── scripts/             # Release build and deterministic geometric PNG/ICO icon generator
 ```
 
-**Requirements:** Rust 1.80+ (`x86_64-pc-windows-msvc`), Node.js 22+, and npm 10+ on Windows 10/11 x64.
+**Requirements:** Rust 1.92+ (`x86_64-pc-windows-msvc`), Node.js 22+, and npm 10+ on Windows 10/11 x64.
 
 ```powershell
-# Install dependencies & run frontend checks
-npm install
-npm run typecheck
+# Install dependencies
+npm ci
+npm --prefix installer ci
+
+# Build both UIs and run all tests. They use fake monitors and temporary folders,
+# so they never change your brightness, startup entry or installed copy.
+npm test
+
+# Lint & Clippy (zero warnings)
 npm run lint
-npm run build
-
-# Run Rust tests & Clippy (zero warnings)
-cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path installer/src-tauri/Cargo.toml --all-targets -- -D warnings
 
-# Build local release executable (src-tauri/target/release/peekaboo.exe)
-npm run tauri -- build --no-bundle
-
-# Build custom dark-mode SFX installer (release/Peekaboo-Setup.exe + release/SHA256SUMS.txt)
-npm --prefix installer install
-npm --prefix installer run build:stub
-node installer/scripts/build-setup.mjs src-tauri/target/release/peekaboo.exe release/Peekaboo-Setup.exe
+# Build release/Peekaboo-Setup.exe + release/SHA256SUMS.txt
+npm run release
 ```
 
 <p align="right"><a href="#readme-top">&#9650; back to top</a></p>
