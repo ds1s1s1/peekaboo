@@ -36,6 +36,11 @@ export interface InstallerCopy {
   cancel: string;
   cancelling: string;
   retry: string;
+  installFailed: string;
+  launchFailed: string;
+  skipIntro: string;
+  minimize: string;
+  close: string;
   completeTitle: string;
   completeSubtitle: string;
   launchApp: string;
@@ -74,7 +79,7 @@ export const COPY: Record<Lang, InstallerCopy> = {
       },
       {
         title: "استعادة تلقائية آمنة",
-        desc: "يعيد سطوع شاشاتك الأصلي فوراً عند الإيقاف أو الخروج أو الإغلاق المفاجئ.",
+        desc: "يعيد سطوع شاشاتك الأصلي عند الإيقاف أو الخروج، وعند التشغيل التالي بعد أي إغلاق مفاجئ.",
       },
     ],
     optionsTitle: "خيارات التثبيت",
@@ -95,6 +100,11 @@ export const COPY: Record<Lang, InstallerCopy> = {
     cancel: "إلغاء",
     cancelling: "جارٍ الإلغاء…",
     retry: "إعادة المحاولة",
+    installFailed: "تعذّر إكمال التثبيت",
+    launchFailed: "تعذّر تشغيل بيكابو",
+    skipIntro: "تخطّي المقدمة",
+    minimize: "تصغير",
+    close: "إغلاق",
     completeTitle: "اكتمل التثبيت بنجاح",
     completeSubtitle:
       "بيكابو جاهز الآن. استخدم الاختصار العام Ctrl + Alt + D أو الشريط المدمج في شريط المهام في أي وقت.",
@@ -132,7 +142,7 @@ export const COPY: Record<Lang, InstallerCopy> = {
       },
       {
         title: "Guaranteed Auto-Restore",
-        desc: "Snapshots original hardware brightness and always restores it on off, quit, or crash.",
+        desc: "Remembers the original hardware brightness and restores it on off or quit, or at the next start after a crash.",
       },
     ],
     optionsTitle: "Installation Options",
@@ -153,6 +163,11 @@ export const COPY: Record<Lang, InstallerCopy> = {
     cancel: "Cancel",
     cancelling: "Cancelling…",
     retry: "Try Again",
+    installFailed: "Setup couldn't finish",
+    launchFailed: "Couldn't start Peekaboo",
+    skipIntro: "Skip intro",
+    minimize: "Minimize",
+    close: "Close",
     completeTitle: "Peekaboo is Ready",
     completeSubtitle:
       "Installation finished cleanly. Use Ctrl + Alt + D or the inline taskbar widget anytime.",

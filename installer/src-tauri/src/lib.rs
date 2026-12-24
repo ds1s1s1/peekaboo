@@ -8,6 +8,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+};
 use winreg::enums::*;
 use winreg::RegKey;
 use zip::ZipArchive;
@@ -16,6 +32,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SFX_MAGIC: &[u8; 8] = b"PKBOSFX1";
 const TARGET_VERSION: &str = env!("PEEKABOO_APP_VERSION");
 const UNINSTALL_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Peekaboo";
+const RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const DEFAULT_DIR_TEXT: &str = r"%LOCALAPPDATA%\Peekaboo";
+/// Everything setup puts into the install folder. Upgrades and uninstalls touch nothing else, since
+/// the user may have picked a folder that holds other files.
+const INSTALLED_FILES: [&str; 3] = [
+    "Peekaboo.exe",
+    "installer_prefs.json",
+    "Uninstall-Peekaboo.cmd",
+];
+const STAGING_DIR: &str = ".peekaboo-setup";
+/// Same as in tauri.conf.json.
+const WINDOW_SIZE: (f64, f64) = (860.0, 560.0);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -52,8 +80,24 @@ fn apply_native_dwm_frame(window: &tauri::WebviewWindow) {
     }
 }
 
+/// Small or highly scaled screens are lower than the window; the page scrolls inside instead.
+fn fit_to_screen(window: &tauri::WebviewWindow) {
+    let Ok(Some(monitor)) = window.primary_monitor() else {
+        return;
+    };
+    let work = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
+    if work.width < WINDOW_SIZE.0 || work.height < WINDOW_SIZE.1 {
+        let _ = window.set_size(tauri::LogicalSize::new(
+            WINDOW_SIZE.0.min(work.width),
+            WINDOW_SIZE.1.min(work.height),
+        ));
+        let _ = window.center();
+    }
+}
+
 struct InstallerState {
     cancel_flag: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -161,6 +205,13 @@ fn expand_default_dir() -> PathBuf {
     base.join("Peekaboo")
 }
 
+fn resolve_dest(typed: &str) -> PathBuf {
+    match typed.trim() {
+        "" | DEFAULT_DIR_TEXT => expand_default_dir(),
+        path => PathBuf::from(path),
+    }
+}
+
 fn expand_appdata_dir() -> Option<PathBuf> {
     std::env::var("APPDATA")
         .ok()
@@ -179,7 +230,30 @@ fn norm_win_path(p: &Path) -> String {
 fn has_unsafe_shell_chars(p: &Path) -> bool {
     let s = p.to_string_lossy();
     s.chars()
-        .any(|c| matches!(c, '\r' | '\n' | '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^'))
+        .any(|c| matches!(c, '\r' | '\n' | '"' | '%' | '|' | '<' | '>'))
+}
+
+fn check_dest(dest: &Path, appdata: Option<&Path>, arabic: bool) -> Result<(), String> {
+    let text = |ar: &str, en: &str| Err(if arabic { ar } else { en }.to_string());
+    if has_unsafe_shell_chars(dest) {
+        return text(
+            "مسار التثبيت فيه رموز غير مدعومة.",
+            "Destination path contains unsupported special characters.",
+        );
+    }
+    if !dest.is_absolute() || dest.file_name().is_none() {
+        return text(
+            r"اكتب مسار المجلد كاملاً، مثل C:\Apps\Peekaboo",
+            r"Enter a full folder path, such as C:\Apps\Peekaboo",
+        );
+    }
+    if appdata.is_some_and(|ad| is_overlapping_appdata_dir(dest, ad)) {
+        return text(
+            "لا يمكن التثبيت داخل مجلد إعدادات المستخدم (%APPDATA%\\Peekaboo) — اختر مجلداً آخر لحماية إعداداتك.",
+            "Cannot install inside the user settings folder (%APPDATA%\\Peekaboo) — please choose a different install folder.",
+        );
+    }
+    Ok(())
 }
 
 fn read_saved_prefs(install_dir: Option<&Path>) -> SavedPrefs {
@@ -264,6 +338,12 @@ fn is_safe_peekaboo_install_dir(dir: &Path) -> bool {
     has_marker && !dir.join("settings.json").is_file()
 }
 
+/// Whether an entry in the Windows app list is ours, not another product with a similar name.
+fn is_our_uninstall_entry(display_name: &str, publisher: &str) -> bool {
+    display_name.to_lowercase().starts_with("peekaboo")
+        && publisher.to_lowercase().starts_with("peekaboo")
+}
+
 fn detect_existing_install_dir() -> Option<PathBuf> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey(UNINSTALL_REG_PATH) {
@@ -278,8 +358,8 @@ fn detect_existing_install_dir() -> Option<PathBuf> {
         for name in uninst.enum_keys().flatten() {
             if let Ok(sub) = uninst.open_subkey(&name) {
                 let dn: String = sub.get_value("DisplayName").unwrap_or_default();
-                let low = dn.to_lowercase();
-                if low.contains("peekaboo") || low.contains("بيكابو") {
+                let publisher: String = sub.get_value("Publisher").unwrap_or_default();
+                if is_our_uninstall_entry(&dn, &publisher) {
                     if let Ok(loc) = sub.get_value::<String, _>("InstallLocation") {
                         let p = PathBuf::from(loc.trim());
                         if !loc.trim().is_empty() && p.exists() && is_safe_peekaboo_install_dir(&p)
@@ -314,39 +394,67 @@ fn remove_dir_with_retry(dir: &Path) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("remove_dir_all failed")))
 }
 
-fn cleanup_previous_install(dest: &Path, prev_dir: Option<&Path>) -> Result<(), String> {
-    if dest.exists() {
-        if is_safe_peekaboo_install_dir(dest) {
-            remove_dir_with_retry(dest).map_err(|e| {
-                format!(
-                    "Failed removing previous installation at {}: {e}",
-                    dest.display()
-                )
-            })?;
-        } else {
-            for file in [
-                "Peekaboo.exe",
-                "peekaboo.exe",
-                "Uninstall-Peekaboo.cmd",
-                "installer_prefs.json",
-            ] {
-                let p = dest.join(file);
-                if p.is_file() {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
+/// Removes only our own files, then the folder if nothing else is in it.
+fn remove_installed_files(dir: &Path) {
+    for file in INSTALLED_FILES {
+        let _ = fs::remove_file(dir.join(file));
     }
+    let _ = fs::remove_dir(dir);
+}
 
-    if let Some(prev) = prev_dir {
-        if prev.exists()
-            && norm_win_path(prev) != norm_win_path(dest)
-            && is_safe_peekaboo_install_dir(prev)
-        {
-            let _ = remove_dir_with_retry(prev);
+/// Moves a file into place over an older one. A virus scanner may hold either for a moment.
+fn move_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut result = fs::rename(from, to);
+    for _ in 0..8 {
+        if result.is_ok() {
+            break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        result = fs::rename(from, to);
     }
-    Ok(())
+    result
+}
+
+/// Unpacks next to the final place and swaps the files at the end, so a cancelled or failed setup
+/// leaves the installed version as it was. Returns false when cancelled.
+fn install_files<F: FnMut(ProgressPayload)>(
+    exe_path: &Path,
+    dest: &Path,
+    prev_dir: Option<&Path>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<bool, String> {
+    let is_new_folder = !dest.exists();
+    let staging = dest.join(STAGING_DIR);
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| format!("Failed creating destination folder: {e}"))?;
+
+    let swap = || -> Result<bool, String> {
+        extract_sfx_payload(exe_path, &staging, cancel, on_progress)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if !staging.join("Peekaboo.exe").is_file() {
+            return Err("Extracted payload is missing Peekaboo.exe".to_string());
+        }
+        let prev_dir = prev_dir.filter(|p| norm_win_path(p) != norm_win_path(dest));
+        stop_running_peekaboo(&[Some(dest), prev_dir].into_iter().flatten().collect::<Vec<_>>());
+        for entry in fs::read_dir(&staging).map_err(|e| e.to_string())?.flatten() {
+            let target = dest.join(entry.file_name());
+            move_with_retry(&entry.path(), &target)
+                .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
+        }
+        if let Some(prev) = prev_dir {
+            remove_installed_files(prev);
+        }
+        Ok(true)
+    };
+    let result = swap();
+    let _ = fs::remove_dir_all(&staging);
+    if is_new_folder && !matches!(result, Ok(true)) {
+        let _ = fs::remove_dir(dest);
+    }
+    result
 }
 
 fn cleanup_user_data_for_clean_install(appdata_peekaboo: &Path) -> Result<(), String> {
@@ -411,12 +519,7 @@ fn cleanup_duplicate_uninstall_entries() {
         if let Ok(sub) = uninst.open_subkey(&name) {
             let dn: String = sub.get_value("DisplayName").unwrap_or_default();
             let pub_str: String = sub.get_value("Publisher").unwrap_or_default();
-            let dnl = dn.to_lowercase();
-            if dnl == "peekaboo"
-                || dnl == "peekaboo (بيكابو)"
-                || dnl.starts_with("peekaboo ")
-                || (dnl.contains("peekaboo") && pub_str.to_lowercase().contains("peekaboo"))
-            {
+            if is_our_uninstall_entry(&dn, &pub_str) {
                 to_remove.push(name);
             }
         }
@@ -475,37 +578,75 @@ fn detect_sfx_bounds(exe_path: &Path) -> Option<(u64, u64)> {
     Some((offset, len))
 }
 
-fn stop_running_peekaboo_processes(dirs: &[&Path]) {
-    let mut stopped_any = false;
-    for dir in dirs {
-        let d_str = dir.to_string_lossy().replace('\'', "''");
-        if d_str.len() < 4 {
-            continue;
+/// PowerShell by full path: a bare name would first be looked up next to the downloaded setup file.
+fn powershell() -> Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut cmd = Command::new(
+        PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Closes a running Peekaboo that was started from one of `dirs`. It is asked to quit first, because
+/// quitting puts back the monitor brightness, and only ended by force when it does not react.
+fn stop_running_peekaboo(dirs: &[&Path]) {
+    let targets: Vec<String> = dirs
+        .iter()
+        .map(|d| norm_win_path(&d.join("Peekaboo.exe")))
+        .collect();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case("Peekaboo.exe") {
+                stop_process_from(entry.th32ProcessID, &targets);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
         }
-        let ps = format!(
-            "$p = '{}'; $procs = Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [StringComparison]::OrdinalIgnoreCase) -and $_.Name -ieq 'Peekaboo.exe' }}; if ($procs) {{ $procs | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; Write-Output 'STOPPED' }}",
-            d_str
-        );
-        if let Ok(out) = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if String::from_utf8_lossy(&out.stdout).contains("STOPPED") {
-                stopped_any = true;
+        let _ = CloseHandle(snapshot);
+    }
+}
+
+unsafe fn stop_process_from(pid: u32, targets: &[String]) {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+    let Ok(process) = OpenProcess(access, false, pid) else {
+        return;
+    };
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    let path = windows::core::PWSTR(buf.as_mut_ptr());
+    if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path, &mut len).is_ok() {
+        let exe = norm_win_path(Path::new(&String::from_utf16_lossy(&buf[..len as usize])));
+        if targets.contains(&exe) {
+            let mut asked = false;
+            let mut hwnd = HWND::default();
+            // The taskbar bar window exists even while the bar is hidden, and closing it quits
+            while let Ok(next) =
+                FindWindowExW(None, Some(hwnd), w!("PeekabooNativeTaskbarBar"), PCWSTR::null())
+            {
+                hwnd = next;
+                let mut owner = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut owner));
+                if owner == pid {
+                    asked |= PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok();
+                }
+            }
+            if !asked || WaitForSingleObject(process, 10_000) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(process, 1);
+                WaitForSingleObject(process, 5_000);
             }
         }
     }
-    if stopped_any {
-        std::thread::sleep(std::time::Duration::from_millis(350));
-    }
+    let _ = CloseHandle(process);
 }
 
 fn extract_sfx_payload<F>(
@@ -583,37 +724,61 @@ where
     Ok(files_extracted)
 }
 
-fn create_shortcut(lnk_path: &Path, target_exe: &Path, working_dir: &Path) {
+/// Through the shell API: the scripting one cannot store names outside the system code page, such as
+/// an Arabic user folder on an English Windows.
+fn create_shortcut(lnk_path: &Path, target_exe: &Path, working_dir: &Path) -> Result<(), String> {
     if let Some(parent) = lnk_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Description='Peekaboo — Secondary Monitor Blackout & Hardware Brightness Dimmer';$s.Save()",
-        esc(lnk_path),
-        esc(target_exe),
-        esc(working_dir),
-        esc(target_exe)
-    );
-    let _ = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let wide = |p: &Path| HSTRING::from(p.as_os_str());
+    let save = || -> windows::core::Result<()> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&wide(target_exe))?;
+            link.SetWorkingDirectory(&wide(working_dir))?;
+            link.SetIconLocation(&wide(target_exe), 0)?;
+            link.SetDescription(w!(
+                "Peekaboo — Secondary Monitor Blackout & Hardware Brightness Dimmer"
+            ))?;
+            link.cast::<IPersistFile>()?.Save(&wide(lnk_path), true)
+        }
+    };
+    save().map_err(|e| format!("Failed creating shortcut {}: {e}", lnk_path.display()))
 }
 
-fn build_uninstall_cmd(dest: &Path) -> String {
-    format!(
-        "@echo off\r\nsetlocal\r\npowershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"$p='{}'; Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [StringComparison]::OrdinalIgnoreCase) -and $_.Name -ieq 'Peekaboo.exe' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}\" >nul 2>&1\r\ndel /F /Q \"%USERPROFILE%\\Desktop\\Peekaboo.lnk\" >nul 2>&1\r\ndel /F /Q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Peekaboo.lnk\" >nul 2>&1\r\nreg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Peekaboo\" /f >nul 2>&1\r\nreg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"Peekaboo\" /f >nul 2>&1\r\nrmdir /S /Q \"{}\"\r\n",
-        dest.to_string_lossy().replace('\'', "''"),
-        dest.to_string_lossy()
-    )
+/// The uninstall script. It finds its own folder at run time instead of having it written in: cmd
+/// reads the file in the console code page, which would garble an Arabic path. For the same reason
+/// it must stay plain ASCII.
+fn build_uninstall_cmd() -> String {
+    [
+        "@echo off",
+        "setlocal",
+        r#"set "PKB=%~dp0""#,
+        r#"set "SYS=%SystemRoot%\System32""#,
+        r#"cd /d "%SystemRoot%""#,
+        // Quits the normal way, which restores monitor brightness; by force only if that fails
+        r#"if exist "%PKB%Peekaboo.exe" start "" /wait "%PKB%Peekaboo.exe" --quit"#,
+        r#""%SYS%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process Peekaboo -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq ($env:PKB + 'Peekaboo.exe') } | Stop-Process -Force; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Peekaboo.lnk') -ErrorAction SilentlyContinue" >nul 2>&1"#,
+        r#"del /F /Q "%USERPROFILE%\Desktop\Peekaboo.lnk" >nul 2>&1"#,
+        r#"del /F /Q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Peekaboo.lnk" >nul 2>&1"#,
+        r#""%SYS%\reg.exe" delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Peekaboo" /f >nul 2>&1"#,
+        r#""%SYS%\reg.exe" delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Peekaboo" /f >nul 2>&1"#,
+        // Browser cache of the controls window
+        r#"if defined LOCALAPPDATA rmdir /S /Q "%LOCALAPPDATA%\app.peekaboo.dimmer" >nul 2>&1"#,
+        r#"del /F /Q "%PKB%Peekaboo.exe" "%PKB%installer_prefs.json" >nul 2>&1"#,
+        // One line, as cmd reads the script line by line. rmdir without /S keeps any other files.
+        r#"(del /F /Q "%PKB%Uninstall-Peekaboo.cmd" & rmdir "%PKB%") >nul 2>&1"#,
+        "",
+    ]
+    .join("\r\n")
+}
+
+fn is_startup_registered() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN_REG_PATH)
+        .and_then(|key| key.get_value::<String, _>("Peekaboo"))
+        .is_ok()
 }
 
 #[tauri::command]
@@ -638,7 +803,8 @@ fn detect_environment() -> EnvInfo {
         saved_language: saved.language,
         saved_desktop_shortcut: saved.desktop_shortcut,
         saved_start_menu_shortcut: saved.start_menu_shortcut,
-        saved_launch_startup: saved.launch_startup,
+        // The app can change this after setup, so the live value counts, not the one from last time
+        saved_launch_startup: is_upgrade.then(is_startup_registered),
         free_mb: free_disk_mb(&dir),
         has_user_data,
     }
@@ -651,21 +817,11 @@ fn check_disk_space(path: String) -> u64 {
 
 #[tauri::command]
 fn pick_install_dir(initial: String) -> Option<String> {
-    let init_esc = initial.replace('\'', "''");
-    let ps = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.SelectedPath='{}'; if($d.ShowDialog() -eq 'OK'){{ Write-Output $d.SelectedPath }}",
-        init_esc
-    );
-    let out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &ps,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
+    // The path comes back over a pipe, which PowerShell would write in the console code page
+    let ps = "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.SelectedPath = $env:PKB_INITIAL; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }";
+    let out = powershell()
+        .env("PKB_INITIAL", initial)
+        .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps])
         .output()
         .ok()?;
     let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -689,7 +845,14 @@ fn close_installer(
 ) {
     state.cancel_flag.store(true, Ordering::SeqCst);
     let _ = window.hide();
-    app.exit(0);
+    // Let a running attempt stop cleanly instead of cutting it off between two files
+    let running = Arc::clone(&state.running);
+    std::thread::spawn(move || {
+        while running.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        app.exit(0);
+    });
 }
 
 fn append_error_log(log_path: &Path, message: &str) -> io::Result<()> {
@@ -714,194 +877,31 @@ fn start_install(
     state: State<'_, InstallerState>,
     options: InstallOptions,
 ) -> Result<(), String> {
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err("Setup is still finishing the previous attempt.".to_string());
+    }
     state.cancel_flag.store(false, Ordering::SeqCst);
     let cancel = Arc::clone(&state.cancel_flag);
+    let running = Arc::clone(&state.running);
 
     std::thread::spawn(move || {
-        let emit_err = |msg: String| {
-            log_setup_error(msg.clone());
-            let _ = app.emit(
-                "install-progress",
-                ProgressPayload {
-                    percent: 0,
-                    step_key: msg,
-                    phase: "runtime".into(),
-                    status: "error".into(),
-                    files_done: 0,
-                    files_total: 0,
-                    speed_mb: 0.0,
-                    eta_sec: 0,
-                },
-            );
+        let result = run_install(&app, &cancel, options);
+        running.store(false, Ordering::SeqCst);
+        let (percent, step_key, phase, status) = match result {
+            Ok(false) => (0, String::new(), "runtime", "cancelled"),
+            Ok(true) => (100, "Done".to_string(), "shortcuts", "complete"),
+            Err(msg) => {
+                log_setup_error(msg.clone());
+                (0, msg, "runtime", "error")
+            }
         };
-
-        let dest = if options.dest_dir.trim().is_empty()
-            || options.dest_dir.contains("%LOCALAPPDATA%")
-        {
-            expand_default_dir()
-        } else {
-            PathBuf::from(options.dest_dir.trim())
-        };
-
-        if has_unsafe_shell_chars(&dest) {
-            emit_err("Destination path contains unsupported special characters.".to_string());
-            return;
-        }
-
-        if let Some(ad) = expand_appdata_dir() {
-            if is_overlapping_appdata_dir(&dest, &ad) {
-                let msg = if options.language == "ar" {
-                    "لا يمكن التثبيت داخل مجلد إعدادات المستخدم (%APPDATA%\\Peekaboo) — اختر مجلداً آخر لحماية إعداداتك."
-                } else {
-                    "Cannot install inside the user settings folder (%APPDATA%\\Peekaboo) — please choose a different install folder."
-                };
-                emit_err(msg.to_string());
-                return;
-            }
-        }
-
-        let prev_dir = detect_existing_install_dir();
-        let mut proc_dirs: Vec<&Path> = vec![dest.as_path()];
-        if let Some(ref prev) = prev_dir {
-            if norm_win_path(prev) != norm_win_path(&dest) {
-                proc_dirs.push(prev.as_path());
-            }
-        }
-
-        stop_running_peekaboo_processes(&proc_dirs);
-
-        if options.clean_install {
-            if let Some(ad) = expand_appdata_dir() {
-                if let Err(e) = cleanup_user_data_for_clean_install(&ad) {
-                    emit_err(e);
-                    return;
-                }
-            }
-        }
-
-        // Remove stale binaries while 100% preserving %APPDATA%\Peekaboo\settings.json
-        if let Err(e) = cleanup_previous_install(&dest, prev_dir.as_deref()) {
-            emit_err(e);
-            return;
-        }
-        if let Err(e) = fs::create_dir_all(&dest) {
-            emit_err(format!("Failed creating destination folder: {e}"));
-            return;
-        }
-
-        let exe_path = std::env::current_exe().unwrap_or_default();
-        if detect_sfx_bounds(&exe_path).is_some() {
-            if let Err(e) = extract_sfx_payload(&exe_path, &dest, &cancel, |payload| {
-                let _ = app.emit("install-progress", payload);
-            }) {
-                emit_err(e);
-                return;
-            }
-            if cancel.load(Ordering::SeqCst) {
-                return;
-            }
-            if !dest.join("Peekaboo.exe").is_file() {
-                emit_err("Extracted payload is missing Peekaboo.exe".to_string());
-                return;
-            }
-        } else {
-            // Dev preview mode (unpacked stub without appended SFX payload)
-            for (idx, phase) in ["runtime", "bundle", "shortcuts"].iter().enumerate() {
-                if cancel.load(Ordering::SeqCst) {
-                    return;
-                }
-                let pct = ((idx + 1) * 30) as u8;
-                let _ = app.emit(
-                    "install-progress",
-                    ProgressPayload {
-                        percent: pct,
-                        step_key: format!("Installing {phase}..."),
-                        phase: (*phase).into(),
-                        status: "working".into(),
-                        files_done: idx + 1,
-                        files_total: 3,
-                        speed_mb: 0.0,
-                        eta_sec: 1,
-                    },
-                );
-                std::thread::sleep(std::time::Duration::from_millis(140));
-            }
-        }
-
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-
-        let prefs = serde_json::json!({
-            "installedVersion": TARGET_VERSION,
-            "language": options.language,
-            "cleanInstall": options.clean_install,
-            "desktopShortcut": options.desktop_shortcut,
-            "startMenuShortcut": options.start_menu_shortcut,
-            "launchStartup": options.launch_startup,
-            "destDir": dest.to_string_lossy(),
-        });
-        let _ = fs::write(
-            dest.join("installer_prefs.json"),
-            serde_json::to_string_pretty(&prefs).unwrap_or_default(),
-        );
-
-        let uninst_cmd = dest.join("Uninstall-Peekaboo.cmd");
-        let _ = fs::write(&uninst_cmd, build_uninstall_cmd(&dest));
-
-        let target_exe = dest.join("Peekaboo.exe");
-        if let Ok(up) = std::env::var("USERPROFILE") {
-            let desktop_lnk = PathBuf::from(up).join("Desktop").join("Peekaboo.lnk");
-            let _ = fs::remove_file(&desktop_lnk);
-            if options.desktop_shortcut {
-                create_shortcut(&desktop_lnk, &target_exe, &dest);
-            }
-        }
-        if let Ok(ad) = std::env::var("APPDATA") {
-            let start_lnk =
-                PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs\Peekaboo.lnk");
-            let _ = fs::remove_file(&start_lnk);
-            if options.start_menu_shortcut {
-                create_shortcut(&start_lnk, &target_exe, &dest);
-            }
-        }
-
-        cleanup_duplicate_uninstall_entries();
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok((key, _)) = hkcu.create_subkey(UNINSTALL_REG_PATH) {
-            let _ = key.set_value("DisplayName", &"Peekaboo (بيكابو)");
-            let _ = key.set_value("DisplayVersion", &TARGET_VERSION);
-            let _ = key.set_value("Publisher", &"Peekaboo Contributors");
-            let _ = key.set_value("InstallLocation", &dest.to_string_lossy().to_string());
-            let _ = key.set_value("DisplayIcon", &target_exe.to_string_lossy().to_string());
-            let _ = key.set_value(
-                "UninstallString",
-                &format!("\"{}\"", uninst_cmd.to_string_lossy()),
-            );
-            let _ = key.set_value("NoModify", &1u32);
-            let _ = key.set_value("NoRepair", &0u32);
-        }
-
-        if let Ok((run_key, _)) =
-            hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-        {
-            if options.launch_startup {
-                let _ = run_key.set_value(
-                    "Peekaboo",
-                    &format!("\"{}\"", target_exe.to_string_lossy()),
-                );
-            } else {
-                let _ = run_key.delete_value("Peekaboo");
-            }
-        }
-
         let _ = app.emit(
             "install-progress",
             ProgressPayload {
-                percent: 100,
-                step_key: "Done".into(),
-                phase: "shortcuts".into(),
-                status: "complete".into(),
+                percent,
+                step_key,
+                phase: phase.into(),
+                status: status.into(),
                 files_done: 1,
                 files_total: 1,
                 speed_mb: 0.0,
@@ -913,13 +913,99 @@ fn start_install(
     Ok(())
 }
 
+/// Returns false when the user cancelled.
+fn run_install(app: &AppHandle, cancel: &AtomicBool, options: InstallOptions) -> Result<bool, String> {
+    let dest = resolve_dest(&options.dest_dir);
+    let appdata = expand_appdata_dir();
+    check_dest(&dest, appdata.as_deref(), options.language == "ar")?;
+
+    let prev_dir = detect_existing_install_dir();
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let installed = install_files(&exe_path, &dest, prev_dir.as_deref(), cancel, |payload| {
+        let _ = app.emit("install-progress", payload);
+    })?;
+    if !installed {
+        return Ok(false);
+    }
+
+    // Now that the old copy is closed and can no longer save its settings again
+    if options.clean_install {
+        if let Some(ad) = &appdata {
+            cleanup_user_data_for_clean_install(ad)?;
+        }
+    }
+
+    let prefs = serde_json::json!({
+        "installedVersion": TARGET_VERSION,
+        "language": options.language,
+        "cleanInstall": options.clean_install,
+        "desktopShortcut": options.desktop_shortcut,
+        "startMenuShortcut": options.start_menu_shortcut,
+        "launchStartup": options.launch_startup,
+        "destDir": dest.to_string_lossy(),
+    });
+    let _ = fs::write(
+        dest.join("installer_prefs.json"),
+        serde_json::to_string_pretty(&prefs).unwrap_or_default(),
+    );
+
+    let uninst_cmd = dest.join("Uninstall-Peekaboo.cmd");
+    fs::write(&uninst_cmd, build_uninstall_cmd())
+        .map_err(|e| format!("Failed writing {}: {e}", uninst_cmd.display()))?;
+
+    let target_exe = dest.join("Peekaboo.exe");
+    // A missing shortcut is no reason to call a working install failed, so it only goes to the log
+    let shortcut = |lnk: PathBuf, wanted: bool| {
+        let _ = fs::remove_file(&lnk);
+        if wanted {
+            if let Err(e) = create_shortcut(&lnk, &target_exe, &dest) {
+                log_setup_error(e);
+            }
+        }
+    };
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        // Where 1.0.0 put it, which is not the real desktop when OneDrive manages that folder
+        let _ = fs::remove_file(PathBuf::from(up).join("Desktop").join("Peekaboo.lnk"));
+    }
+    if let Ok(desktop) = app.path().desktop_dir() {
+        shortcut(desktop.join("Peekaboo.lnk"), options.desktop_shortcut);
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        shortcut(
+            PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs\Peekaboo.lnk"),
+            options.start_menu_shortcut,
+        );
+    }
+
+    cleanup_duplicate_uninstall_entries();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(UNINSTALL_REG_PATH) {
+        let _ = key.set_value("DisplayName", &"Peekaboo (بيكابو)");
+        let _ = key.set_value("DisplayVersion", &TARGET_VERSION);
+        let _ = key.set_value("Publisher", &"Peekaboo Contributors");
+        let _ = key.set_value("InstallLocation", &dest.to_string_lossy().to_string());
+        let _ = key.set_value("DisplayIcon", &target_exe.to_string_lossy().to_string());
+        let _ = key.set_value(
+            "UninstallString",
+            &format!("\"{}\"", uninst_cmd.to_string_lossy()),
+        );
+        let _ = key.set_value("NoModify", &1u32);
+        let _ = key.set_value("NoRepair", &1u32);
+    }
+
+    if let Ok((run_key, _)) = hkcu.create_subkey(RUN_REG_PATH) {
+        if options.launch_startup {
+            let _ = run_key.set_value("Peekaboo", &format!("\"{}\"", target_exe.to_string_lossy()));
+        } else {
+            let _ = run_key.delete_value("Peekaboo");
+        }
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 fn launch_installed_app(path: String) -> Result<(), String> {
-    let dir = if path.trim().is_empty() || path.contains("%LOCALAPPDATA%") {
-        expand_default_dir()
-    } else {
-        PathBuf::from(path.trim())
-    };
+    let dir = resolve_dest(&path);
     let exe = dir.join("Peekaboo.exe");
     if !exe.is_file() {
         return Err("Peekaboo.exe not found in target folder".into());
@@ -975,18 +1061,8 @@ fn run_sfx_selftest(dest: &Path, out_json: Option<&Path>) -> Result<serde_json::
     }
     let is_upgrade = is_safe_peekaboo_install_dir(dest);
     let prev_prefs = read_saved_prefs(Some(dest));
-    cleanup_previous_install(dest, None)?;
-    fs::create_dir_all(dest)
-        .map_err(|e| format!("Failed creating selftest destination folder: {e}"))?;
-
     let exe_path = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let cancel = AtomicBool::new(false);
-    let extracted_files = extract_sfx_payload(&exe_path, dest, &cancel, |_| {})?;
-
-    let has_peekaboo_exe = dest.join("Peekaboo.exe").is_file();
-    if !has_peekaboo_exe {
-        return Err("Extracted payload incomplete (missing Peekaboo.exe)".to_string());
-    }
+    install_files(&exe_path, dest, None, &AtomicBool::new(false), |_| {})?;
 
     let preserved_language = prev_prefs.language.unwrap_or_else(|| "ar".to_string());
     let prefs = serde_json::json!({
@@ -1004,14 +1080,13 @@ fn run_sfx_selftest(dest: &Path, out_json: Option<&Path>) -> Result<serde_json::
     .map_err(|e| format!("Failed writing installer_prefs.json: {e}"))?;
 
     let uninst_cmd = dest.join("Uninstall-Peekaboo.cmd");
-    let _ = fs::write(&uninst_cmd, build_uninstall_cmd(dest));
+    let _ = fs::write(&uninst_cmd, build_uninstall_cmd());
 
     let report = serde_json::json!({
         "ok": true,
         "isUpgrade": is_upgrade,
         "preservedLanguage": preserved_language,
-        "extractedFiles": extracted_files,
-        "hasPeekabooExe": has_peekaboo_exe,
+        "hasPeekabooExe": dest.join("Peekaboo.exe").is_file(),
         "targetVersion": TARGET_VERSION,
     });
     let json_target = out_json
@@ -1060,10 +1135,12 @@ pub fn run() {
     tauri::Builder::default()
         .manage(InstallerState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(false)),
         })
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 apply_native_dwm_frame(&win);
+                fit_to_screen(&win);
             }
             Ok(())
         })
@@ -1183,31 +1260,207 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A setup file whose payload is `entries`.
+    fn fake_setup(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut zip_bytes = Vec::new();
+        let mut zw = ZipWriter::new(Cursor::new(&mut zip_bytes));
+        for (name, data) in entries {
+            zw.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+        let mut blob = b"STUB".to_vec();
+        blob.extend_from_slice(&zip_bytes);
+        blob.extend_from_slice(&4u64.to_le_bytes());
+        blob.extend_from_slice(&(zip_bytes.len() as u64).to_le_bytes());
+        blob.extend_from_slice(SFX_MAGIC);
+        fs::write(path, blob).unwrap();
+    }
+
+    fn write_old_install(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        for file in INSTALLED_FILES {
+            fs::write(dir.join(file), b"old").unwrap();
+        }
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn upgrade_cleanup_preserves_user_settings() {
-        let root = temp_test_dir("upgrade");
-        let old_dir = root.join("old-peekaboo");
-        let new_dir = root.join("new-peekaboo");
-        let user_data = root.join("appdata-peekaboo");
+    fn upgrade_replaces_our_files_and_keeps_everything_else() {
+        let root = temp_test_dir("upgrade محمد");
+        let setup = root.join("setup.exe");
+        fake_setup(&setup, &[("Peekaboo.exe", b"new")]);
+        let dest = root.join("Tools");
+        write_old_install(&dest);
+        fs::write(dest.join("thesis.docx"), b"important").unwrap();
+        fs::create_dir(dest.join("photos")).unwrap();
 
-        fs::create_dir_all(&old_dir).unwrap();
-        fs::write(old_dir.join("Peekaboo.exe"), b"old-exe").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(install_files(&setup, &dest, Some(&dest), &cancel, |_| {}).unwrap());
+        assert_eq!(fs::read(dest.join("Peekaboo.exe")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("thesis.docx")).unwrap(), b"important");
+        assert!(dest.join("photos").is_dir());
+        assert!(!dest.join(STAGING_DIR).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        fs::create_dir_all(&new_dir).unwrap();
-        fs::write(new_dir.join("Peekaboo.exe"), b"prev-exe").unwrap();
+    #[test]
+    fn moving_to_another_folder_removes_only_our_files_from_the_old_one() {
+        let root = temp_test_dir("move");
+        let setup = root.join("setup.exe");
+        fake_setup(&setup, &[("Peekaboo.exe", b"new")]);
+        let (shared, own, dest) = (root.join("shared"), root.join("own"), root.join("new"));
+        write_old_install(&shared);
+        fs::write(shared.join("notes.txt"), b"important").unwrap();
+        write_old_install(&own);
 
-        fs::create_dir_all(&user_data).unwrap();
-        fs::write(user_data.join("settings.json"), b"{\"enabled\":true}").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(install_files(&setup, &dest, Some(&shared), &cancel, |_| {}).unwrap());
+        assert_eq!(names_in(&shared), ["notes.txt"]);
+        assert!(install_files(&setup, &dest, Some(&own), &cancel, |_| {}).unwrap());
+        assert!(!own.exists());
+        assert_eq!(names_in(&dest), ["Peekaboo.exe"]);
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        assert!(is_safe_peekaboo_install_dir(&old_dir));
-        assert!(is_safe_peekaboo_install_dir(&new_dir));
-        assert!(!is_safe_peekaboo_install_dir(&user_data));
+    #[test]
+    fn a_failed_or_cancelled_setup_leaves_the_old_version_working() {
+        let root = temp_test_dir("failed");
+        let dest = root.join("Peekaboo");
+        write_old_install(&dest);
+        let before = names_in(&dest);
+        let run = |setup: &Path, cancel: bool, dest: &Path| {
+            install_files(setup, dest, None, &AtomicBool::new(cancel), |_| {})
+        };
 
-        cleanup_previous_install(&new_dir, Some(&old_dir)).unwrap();
-        assert!(!old_dir.exists());
-        assert!(!new_dir.exists());
-        assert!(user_data.join("settings.json").is_file());
+        let good = root.join("good.exe");
+        fake_setup(&good, &[("Peekaboo.exe", b"new")]);
+        assert!(!run(&good, true, &dest).unwrap());
 
+        let empty = root.join("empty.exe");
+        fake_setup(&empty, &[("readme.txt", b"no program")]);
+        assert!(run(&empty, false, &dest).is_err());
+
+        // Download that stopped half way: the end marker is missing
+        let cut = root.join("cut.exe");
+        let bytes = fs::read(&good).unwrap();
+        fs::write(&cut, &bytes[..bytes.len() - 10]).unwrap();
+        assert!(run(&cut, false, &dest).is_err());
+
+        // One flipped byte in the program
+        let damaged = root.join("damaged.exe");
+        let mut bytes = bytes;
+        let at = bytes.windows(3).position(|w| w == b"new").unwrap_or(4 + 30 + 12);
+        bytes[at] ^= 0xFF;
+        fs::write(&damaged, bytes).unwrap();
+        assert!(run(&damaged, false, &dest).is_err());
+
+        assert_eq!(names_in(&dest), before);
+        assert_eq!(fs::read(dest.join("Peekaboo.exe")).unwrap(), b"old");
+
+        // Nothing is left of a folder that did not exist before
+        let fresh = root.join("Fresh");
+        assert!(run(&empty, false, &fresh).is_err());
+        assert!(!fresh.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn typed_folders_are_checked() {
+        let appdata = Path::new(r"C:\Users\Demo\AppData\Roaming\Peekaboo");
+        let ok = |p: &str| check_dest(&resolve_dest(p), Some(appdata), false).is_ok();
+        assert!(ok(r"C:\Users\Demo\AppData\Local\Peekaboo"));
+        assert!(ok(r"D:\برامج\بيكابو"));
+        assert!(ok(r"C:\Users\Tom & Jerry\AppData\Local\Peekaboo"));
+        for bad in [
+            "Peekaboo",
+            r"..\Peekaboo",
+            r"\Peekaboo",
+            r"C:\",
+            "C:",
+            r"%USERPROFILE%\Apps",
+            r"C:\Users\Demo\AppData\Roaming\Peekaboo",
+            r"C:\Users\Demo\AppData\Roaming",
+        ] {
+            assert!(!ok(bad), "accepted {bad}");
+        }
+        assert_eq!(resolve_dest(" "), expand_default_dir());
+        assert_eq!(resolve_dest(DEFAULT_DIR_TEXT), expand_default_dir());
+        let arabic = check_dest(Path::new("Peekaboo"), None, true).unwrap_err();
+        assert!(arabic.starts_with("اكتب"));
+    }
+
+    #[test]
+    fn other_products_in_the_app_list_are_left_alone() {
+        assert!(is_our_uninstall_entry("Peekaboo (بيكابو)", "Peekaboo Contributors"));
+        assert!(is_our_uninstall_entry("Peekaboo", "peekaboo")); // Tauri's own NSIS bundle
+        assert!(!is_our_uninstall_entry("Peekaboo Photo Viewer", "Contoso"));
+        assert!(!is_our_uninstall_entry("Peekaboo", ""));
+        assert!(!is_our_uninstall_entry("Toys for peekaboo", "Peekaboo Toys"));
+    }
+
+    #[test]
+    fn shortcut_works_in_folders_with_any_letters() {
+        let root = temp_test_dir("lnk");
+        for name in ["Plain Dir", "محمد", "日本語", "O’Brien & Söhne"] {
+            let dir = root.join(name).join("Peekaboo");
+            fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("Peekaboo.exe");
+            fs::write(&exe, b"MZ").unwrap();
+            let lnk = dir.join("Peekaboo.lnk");
+            create_shortcut(&lnk, &exe, &dir).unwrap();
+            let raw = fs::read(&lnk).unwrap();
+            let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(raw.windows(wide.len()).any(|w| w == wide), "{name} is not in the shortcut");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_from_powershell_keeps_arabic_letters() {
+        let out = powershell()
+            .env("PKB_INITIAL", r"D:\برامج\日本 ’x’")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; [Console]::Out.Write($env:PKB_INITIAL)")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), r"D:\برامج\日本 ’x’");
+    }
+
+    #[test]
+    fn stopping_only_ends_copies_from_the_given_folder() {
+        let root = temp_test_dir("stop محمد");
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+        let start = |folder: &str| {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(&ping, dir.join("Peekaboo.exe")).unwrap();
+            let child = Command::new(dir.join("Peekaboo.exe"))
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            (dir, child)
+        };
+        let (dir, mut ours) = start("Peekaboo");
+        let (_, mut other) = start("Peekaboo 2");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stop_running_peekaboo(&[&dir]);
+        let ours_ended = ours.try_wait().unwrap().is_some();
+        let other_ended = other.try_wait().unwrap().is_some();
+        let _ = ours.kill();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(ours_ended && !other_ended, "ours={ours_ended} other={other_ended}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1277,12 +1530,79 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_script_cleans_shortcuts_and_hkcu_keys() {
-        let script = build_uninstall_cmd(Path::new(r"C:\Temp\PeekabooTest"));
+    fn uninstall_script_is_ascii_and_never_wipes_a_folder_of_the_user() {
+        let script = build_uninstall_cmd();
+        assert!(script.is_ascii(), "cmd would misread other letters");
         assert!(script.contains(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Peekaboo"));
-        assert!(script.contains(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"));
-        assert!(script.contains("Peekaboo.lnk"));
-        assert!(!script.contains("APPDATA%\\Peekaboo"));
+        assert!(script.contains(r#"CurrentVersion\Run" /v "Peekaboo""#));
+        assert!(script.contains("--quit"), "brightness is only restored by a normal exit");
+        assert!(!script.contains(r"APPDATA%\Peekaboo"), "settings are kept");
+        for line in script.lines().filter(|l| l.contains("rmdir /S")) {
+            assert!(line.contains(r#""%LOCALAPPDATA%\app.peekaboo.dimmer""#), "{line}");
+        }
+    }
+
+    /// Runs the real script with registry, desktop and profile pointing into a temp folder.
+    #[test]
+    fn uninstall_removes_the_app_and_nothing_else() {
+        let root = temp_test_dir("uninstall");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let test_key = format!(r"Software\PeekabooSetupTest_{}", std::process::id());
+        let script = build_uninstall_cmd()
+            .replace(r"Software\Microsoft\Windows\CurrentVersion", &test_key)
+            .replace("[Environment]::GetFolderPath('Desktop')", "$env:USERPROFILE");
+        assert_eq!(script.matches(&test_key).count(), 2);
+        assert!(!script.contains("GetFolderPath"));
+
+        for (i, name) in ["Peekaboo", "محمد", "A & B ^ (x) !y! 100% 日本"].iter().enumerate() {
+            let profile = root.join(format!("profile{i}"));
+            let dir = root.join(name);
+            let start_menu = profile.join(r"Roaming\Microsoft\Windows\Start Menu\Programs");
+            let cache = profile.join(r"Local\app.peekaboo.dimmer\EBWebView");
+            let settings = profile.join(r"Roaming\Peekaboo\settings.json");
+            for d in [&dir, &start_menu, &cache, &profile.join("Desktop"), settings.parent().unwrap()] {
+                fs::create_dir_all(d).unwrap();
+            }
+            write_old_install(&dir);
+            // A harmless program that ends by itself
+            fs::copy(system.join("HOSTNAME.EXE"), dir.join("Peekaboo.exe")).unwrap();
+            fs::write(dir.join("Uninstall-Peekaboo.cmd"), &script).unwrap();
+            let shortcuts = [
+                start_menu.join("Peekaboo.lnk"),
+                profile.join(r"Desktop\Peekaboo.lnk"),
+                profile.join("Peekaboo.lnk"),
+            ];
+            for lnk in &shortcuts {
+                fs::write(lnk, b"x").unwrap();
+            }
+            fs::write(&settings, b"{}").unwrap();
+            let keep_folder = i == 1;
+            if keep_folder {
+                fs::write(dir.join("thesis.docx"), b"important").unwrap();
+            }
+
+            Command::new(dir.join("Uninstall-Peekaboo.cmd"))
+                .env("USERPROFILE", &profile)
+                .env("APPDATA", profile.join("Roaming"))
+                .env("LOCALAPPDATA", profile.join("Local"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+
+            if keep_folder {
+                assert_eq!(names_in(&dir), ["thesis.docx"]);
+            } else {
+                assert!(!dir.exists(), "{name}: left {:?}", names_in(&dir));
+            }
+            for lnk in &shortcuts {
+                assert!(!lnk.exists(), "{name}: {} is still there", lnk.display());
+            }
+            assert!(!cache.exists());
+            assert!(settings.is_file(), "{name}: settings were deleted");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -105,7 +105,7 @@ export function App() {
     defaultDir: "%LOCALAPPDATA%\\Peekaboo",
     isUpgrade: false,
     installedVersion: null,
-    targetVersion: "1.0.0",
+    targetVersion: "",
     savedLanguage: null,
     savedDesktopShortcut: null,
     savedStartMenuShortcut: null,
@@ -174,10 +174,15 @@ export function App() {
     let unlisten: (() => void) | undefined;
     void listen<ProgressPayload>("install-progress", (ev) => {
       const p = ev.payload;
-      setProgress(p);
       if (p.status === "error") {
-        setInstallError(p.stepKey || "Installation failed");
+        setInstallError(p.stepKey);
         setCancelling(false);
+        return;
+      }
+      setProgress(p);
+      if (p.status === "cancelled") {
+        setCancelling(false);
+        setStep("welcome");
       } else if (p.status === "complete" || p.percent >= 100) {
         setCancelling(false);
         setStep("complete");
@@ -251,18 +256,13 @@ export function App() {
   );
 
   const handleCancel = useCallback(async () => {
+    // The "cancelled" event goes back to the start; setup may also be past the point of stopping
     setCancelling(true);
-    try {
-      await invoke("cancel_install");
-    } finally {
-      window.setTimeout(() => {
-        setCancelling(false);
-        setStep("welcome");
-      }, 180);
-    }
+    await invoke("cancel_install").catch(() => setCancelling(false));
   }, []);
 
   const handleLaunchApp = useCallback(async () => {
+    setInstallError(null);
     try {
       await invoke("launch_installed_app", { path: destDir });
       await invoke("close_installer").catch(() => getCurrentWindow().close());
@@ -289,7 +289,7 @@ export function App() {
           type="button"
           onClick={() => setShowSplash(false)}
           className="splash-fade absolute inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-[#07080C] text-center cursor-pointer"
-          aria-label="Skip intro"
+          aria-label={t.skipIntro}
         >
           <PeekabooMark className="h-16 w-16" />
           <div className="text-xl font-bold tracking-tight text-white">{t.brand}</div>
@@ -305,9 +305,11 @@ export function App() {
         <div data-tauri-drag-region className="flex items-center gap-2.5">
           <PeekabooMark className="h-6.5 w-6.5 shrink-0" />
           <span className="text-sm font-bold tracking-tight text-white">{t.brand}</span>
-          <span className="rounded-md border border-[#F0B44C]/30 bg-[#F0B44C]/12 px-2 py-0.5 text-[10px] font-bold text-[#F7CF75] tabular-nums">
-            v{env.targetVersion}
-          </span>
+          {env.targetVersion ? (
+            <span className="rounded-md border border-[#F0B44C]/30 bg-[#F0B44C]/12 px-2 py-0.5 text-[10px] font-bold text-[#F7CF75] tabular-nums">
+              v{env.targetVersion}
+            </span>
+          ) : null}
           <span className="text-xs text-[#A1ABB8]">· {t.setupLabel}</span>
         </div>
 
@@ -315,7 +317,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setLang(isAr ? "en" : "ar")}
-            disabled={step === "installing" && !installError}
+            disabled={step === "installing" && installError === null}
             className="h-7 px-2.5 rounded-lg border border-white/[0.10] bg-white/[0.04] text-[11px] font-semibold text-slate-200 hover:bg-white/[0.10] disabled:opacity-40 pressable"
           >
             {isAr ? "English" : "العربية"}
@@ -324,7 +326,7 @@ export function App() {
           <button
             type="button"
             onClick={handleMinimize}
-            aria-label="Minimize"
+            aria-label={t.minimize}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-white/[0.08] hover:text-white pressable"
           >
             <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none" aria-hidden="true">
@@ -335,7 +337,7 @@ export function App() {
           <button
             type="button"
             onClick={handleClose}
-            aria-label="Close"
+            aria-label={t.close}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-500/20 hover:text-rose-300 pressable"
           >
             <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none" aria-hidden="true">
@@ -360,7 +362,7 @@ export function App() {
               <div className="min-w-0">
                 <p className="truncate text-sm font-bold text-white">{t.brand}</p>
                 <p className="truncate text-[11px] text-[#F5C569] tabular-nums">
-                  v{env.targetVersion}
+                  {env.targetVersion ? `v${env.targetVersion}` : null}
                 </p>
               </div>
             </div>
@@ -413,7 +415,7 @@ export function App() {
         </aside>
 
         {/* Step Content Panel */}
-        <main className="flex flex-1 flex-col justify-between p-7 min-w-0">
+        <main className="flex flex-1 flex-col justify-between gap-4 overflow-y-auto p-7 min-w-0">
           {step === "welcome" ? (
             <>
               <div className="flex flex-col gap-5">
@@ -592,18 +594,23 @@ export function App() {
                   </div>
                 </div>
 
-                {installError ? (
+                {installError !== null ? (
                   <div
                     role="alert"
                     className="w-full max-w-md rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200"
                   >
-                    {installError}
+                    <p className="font-semibold">{t.installFailed}</p>
+                    {installError !== "" ? (
+                      <p dir="auto" className="mt-1 break-words">
+                        {installError}
+                      </p>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-white/[0.07]">
-                {installError ? (
+                {installError !== null ? (
                   <>
                     <button
                       type="button"
@@ -650,6 +657,11 @@ export function App() {
                 >
                   {destDir}
                 </div>
+                {installError !== null ? (
+                  <p role="alert" className="text-xs text-rose-200">
+                    {t.launchFailed}: <bdi>{installError}</bdi>
+                  </p>
+                ) : null}
               </div>
 
               <div className="flex items-center justify-between gap-3 pt-4 border-t border-white/[0.07]">
