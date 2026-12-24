@@ -8,6 +8,11 @@
     "build": "tsc --noEmit && vite build",
     "lint": "eslint src",
     "typecheck": "tsc --noEmit",
+    "test:ui": "node --test tests/*.test.mjs",
+    "test:app": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:installer": "cargo test --manifest-path installer/src-tauri/Cargo.toml",
+    "test": "npm run build && npm --prefix installer run build && npm run test:ui && npm run test:app && npm run test:installer",
+    "release": "node scripts/build-release.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

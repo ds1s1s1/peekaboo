@@ -6,8 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit",
-    "build:stub": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --release"
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@fontsource/ibm-plex-sans-arabic": "^5.2.5",

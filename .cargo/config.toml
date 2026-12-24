@@ -1,17 +1,6 @@
-[build]
-rustflags = [
-  "--remap-path-prefix=C:\\Users\\gaawo=/user",
-  "--remap-path-prefix=C:/Users/gaawo=/user",
-  "--remap-path-prefix=A:\\ss\\peekaboo=/peekaboo",
-  "--remap-path-prefix=A:/ss/peekaboo=/peekaboo",
-]
-
+# scripts/build-release.mjs adds --remap-path-prefix, as the paths differ on every PC
 [target.x86_64-pc-windows-msvc]
 rustflags = [
-  "--remap-path-prefix=C:\\Users\\gaawo=/user",
-  "--remap-path-prefix=C:/Users/gaawo=/user",
-  "--remap-path-prefix=A:\\ss\\peekaboo=/peekaboo",
-  "--remap-path-prefix=A:/ss/peekaboo=/peekaboo",
   "-C", "control-flow-guard",
   "-C", "link-arg=/PDBALTPATH:peekaboo.pdb",
   "-C", "link-arg=/DYNAMICBASE",

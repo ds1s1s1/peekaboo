@@ -14,9 +14,7 @@ const repoRoot = path.resolve(installerDir, "..");
 const appExe = path.resolve(appExeArg);
 const outExe = path.resolve(outExeArg);
 const baseExe = path.resolve(
-  installerDir,
-  "src-tauri",
-  "target",
+  process.env.CARGO_TARGET_DIR ?? path.join(installerDir, "src-tauri", "target"),
   "release",
   "peekaboo-setup.exe"
 );
