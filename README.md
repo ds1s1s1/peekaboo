@@ -147,7 +147,7 @@ npm run release
 <!-- badges -->
 
 [badge-download]: https://img.shields.io/badge/Download_Latest-Peekaboo--Setup.exe-F0B44C?style=for-the-badge&logo=windows&logoColor=141008&labelColor=14161D
-[badge-version]: https://img.shields.io/badge/release-v1.0.0-F0B44C?style=for-the-badge&labelColor=14161D
+[badge-version]: https://img.shields.io/badge/release-v1.0.1-F0B44C?style=for-the-badge&labelColor=14161D
 [badge-windows]: https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-F0B44C?style=for-the-badge&logo=windows&logoColor=white&labelColor=14161D
 [badge-stack]: https://img.shields.io/badge/Rust-Tauri%20v2-7EC8E3?style=for-the-badge&logo=rust&logoColor=white&labelColor=14161D
 [badge-uac]: https://img.shields.io/badge/Installer-Zero--UAC%20SFX-22C55E?style=for-the-badge&logo=shield&logoColor=white&labelColor=14161D
