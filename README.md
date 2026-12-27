@@ -1,15 +1,17 @@
 <div align="center">
 <a name="readme-top"></a>
 
+**English** &middot; [العربية](README.ar.md)
+
+<br/>
+
 <img src="src-tauri/icons/icon.png" width="88" height="88" alt="Peekaboo Icon">
 
 <br/>
 
-# Peekaboo — بيكابو
+# Peekaboo
 
 ### Effortless secondary-monitor blackout & true hardware backlight dimming for Windows.
-
-**تعتيم الشاشات الثانوية وخفض سطوع الإضاءة الخلفية الحقيقي عبر DDC/CI بضغطة واحدة.**
 
 An ultra-lightweight, **Rust-first** Windows 10/11 desktop utility built with **Tauri v2**, native click-through Win32 overlays, hardware **DDC/CI** backlight control, an inline frameless Windows Taskbar widget, and full **Arabic RTL / English LTR** support.
 
@@ -38,14 +40,14 @@ An ultra-lightweight, **Rust-first** Windows 10/11 desktop utility built with **
 
 ## Core Highlights
 
-| Feature | What It Does | الميزة |
-| :--- | :--- | :--- |
-| **Dual Software Blackout (`0–100%`)** | Spawns native Win32 click-through `#000000` overlays (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE`) covering secondary displays including their taskbar, hidden at `0%` for zero DWM overhead. If every display is selected, blackout stops at `75%` so you can always see the controls. | **تعتيم الشاشة (`0–100%`)** — طبقة سوداء لا تعيق النقر ولا تسرق التركيز وتغطي الشاشة الثانوية بالكامل. |
-| **Real DDC/CI Hardware Brightness** | Calls Windows `dxva2.dll` on a dedicated `45ms`-debounced Rust worker thread to dim the **actual physical backlight** of IPS/VA monitors, eliminating backlight glow in dark rooms. | **سطوع الشاشة الحقيقي (DDC/CI)** — يتحكم بإضاءة الشاشة الفعلية لإزالة توهج الخلفية في الغرف المظلمة. |
-| **`"مع بعض"` / Link Together Toggle** | Synchronizes Screen Blackout (`0% → 100%`) and Hardware Backlight (`baseline → 0%`) proportionally in tandem — or unlink to control both sliders independently. | **زر «مع بعض»** — يزامن التعتيم والسطوع الحقيقي تلقائياً، أو يفصل بينهما للتحكم المستقل. |
-| **Inline Clear-Glass Taskbar Widget** | Frameless transparent readout sitting cleanly **inside** the Windows Taskbar beside the System Tray chevron (`^`), revealing a feather-light Clear Glass slider on hover and supporting instant **±5% mouse-wheel** dimming. | **ودجت شريط المهام المدمج** — مؤشر شفاف داخل شريط المهام مع تمرير العجلة للتعتيم الفوري ±5%. |
-| **4K & Mixed-DPI `PerMonitorV2` Ready** | Enforces Per-Monitor V2 DPI awareness on every Win32 thread with double-pass physical `SetWindowPos`, `WM_DPICHANGED` handling, and automatic Arabic RTL / English LTR taskbar detection. | **دعم كامل لشاشات 4K والـ DPI المختلط** — تغطية 100% بالبكسل الفعلي ودعم تلقائي لشريط المهام العربي RTL. |
-| **Global Hotkey & Auto-Restore Safety** | Rebindable layout-independent shortcut (`Ctrl + Alt + D` default, works identically in Arabic & English keyboard layouts), per-user startup option, and guaranteed brightness restore on exit. | **اختصار عام واستعادة آمنة** — اختصار `Ctrl + Alt + D` يعمل مع لوحة المفاتيح العربية مع استعادة مضمونة للسطوع الأصلي. |
+| Feature | What It Does |
+| :--- | :--- |
+| **Dual Software Blackout (`0–100%`)** | Spawns native Win32 click-through `#000000` overlays (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW \| WS_EX_NOACTIVATE`) covering secondary displays including their taskbar, hidden at `0%` for zero DWM overhead. If every display is selected, blackout stops at `75%` so you can always see the controls. |
+| **Real DDC/CI Hardware Brightness** | Calls Windows `dxva2.dll` on a dedicated `45ms`-debounced Rust worker thread to dim the **actual physical backlight** of IPS/VA monitors, eliminating backlight glow in dark rooms. |
+| **Link Together Toggle** | Synchronizes Screen Blackout (`0% → 100%`) and Hardware Backlight (`baseline → 0%`) proportionally in tandem — or unlink to control both sliders independently. |
+| **Inline Clear-Glass Taskbar Widget** | Frameless transparent readout sitting cleanly **inside** the Windows Taskbar beside the System Tray chevron (`^`), revealing a feather-light Clear Glass slider on hover and supporting instant **±5% mouse-wheel** dimming. |
+| **4K & Mixed-DPI `PerMonitorV2` Ready** | Enforces Per-Monitor V2 DPI awareness on every Win32 thread with double-pass physical `SetWindowPos`, `WM_DPICHANGED` handling, and automatic Arabic RTL / English LTR taskbar detection. |
+| **Global Hotkey & Auto-Restore Safety** | Rebindable layout-independent shortcut (`Ctrl + Alt + D` default, works identically in Arabic & English keyboard layouts), per-user startup option, and guaranteed brightness restore on exit. |
 
 <p align="right"><a href="#readme-top">&#9650; back to top</a></p>
 
